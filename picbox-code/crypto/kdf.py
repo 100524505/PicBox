@@ -1,29 +1,43 @@
 import os
+from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
-SALT_LENGTH = 16  # Length of the salt in bytes
+SALT_LENGTH = 16  # Length of the salt in bytes (128 bits)
 ARGON2_ITERATIONS = 3  # Number of iterations for the Argon2id algorithm
 ARGON2_MEMORY_COST = 1024 * 64  # Memory cost parameter (in kibibytes)
 ARGON2_LANES = 4  # Degree of parallelism
 ARGON2_LENGTH = 32  # Desired length of the derived key in bytes
 
+# https://cryptography.io/en/44.0.1/hazmat/primitives/key-derivation-functions/
+
 def gen_salt() -> bytes:
     """Generate a random salt for key derivation."""
     return os.urandom(SALT_LENGTH)
 
-def kdf_argon2(password: bytes, salt: bytes) -> bytes:
-    """
-    Derive a key from the given password using Argon2id.
-
-    :param password: The password to derive the key from.
-    :param salt: A unique salt for this derivation.
-    :return: The derived key as bytes.
-    """
-    kdf = Argon2id(
-        iterations=ARGON2_ITERATIONS,
-        memory_cost=ARGON2_MEMORY_COST,
-        parallelism=ARGON2_LANES,
+def _build(salt: bytes) -> Argon2id:
+    return Argon2id(
+        salt=salt,
         length=ARGON2_LENGTH,
-        salt=salt
+        iterations=ARGON2_ITERATIONS,
+        lanes=ARGON2_LANES,
+        memory_cost=ARGON2_MEMORY_COST,       
     )
-    return kdf.derive(password)
+
+def derive_key(password: bytes, salt: bytes) -> bytes:
+    _check(password, salt)
+    return _build(salt).derive(password)
+
+def verify_key(password: bytes, salt: bytes, expected: bytes) -> bool:
+    """Comprueba una contraseña contra un valor derivado guardado."""
+    _check(password, salt)
+    try:
+        _build(salt).verify(password, expected)  # comparación en tiempo constante
+        return True
+    except InvalidKey:
+        return False
+
+def _check(password: bytes, salt: bytes) -> None:
+    if not isinstance(password, bytes) or len(password) == 0:
+        raise ValueError("La contraseña debe ser bytes no vacíos")
+    if not isinstance(salt, bytes) or len(salt) != SALT_LENGTH:
+        raise ValueError(f"La salt debe ser de {SALT_LENGTH} bytes")

@@ -1,0 +1,7 @@
+PARA EL ALMACENAMIENTO/OBTENCION POSTERIOR DE FOTO 
+    considerar un aad en el AEAD construido con el 
+    propietario, nombre de la foto y versión
+    para evitar ataque de swapping (porque si no, 
+    se podría modificar el resultado de AES de dos 
+    fotos y se validarían aunque hayamos 
+    sobreescrito o cambiado una foto por otra).

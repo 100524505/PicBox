@@ -1,5 +1,8 @@
 """Gestión de claves.
 Une las funciones de crypto/ para derivar la KEK y para proteger claves con ella. 
+Al generar una clave para cada imagen, se cifra con la KEK del usuario y se guarda en la DB.
+No se comparten las colecciones, solo archivos individuales (cada uno con su propia clave).
+
 """
 
 from crypto import aead, kdf

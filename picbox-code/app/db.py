@@ -1,12 +1,18 @@
 """Base de datos de PicBox (SQLite).
 Solo guarda y lee datos. 
-No hace criptografía: la base de datos se considera no confiable (solo entra información ya cifrada o pública)
+No hace criptografía: la base de datos se considera no confiable (solo entra información ya cifrada o pública).
+
+Elegimos SQLite porque es simple pero implementa el mecanismo delete on cascade, que no proporcionarían archivos json.
+Además, aporta transacciones atómicas (como los inserts) en lugar de dejar estados intermedios si falla algo.
+También es compatible con el tipo BLOB (con el que podemos guardar archivos grandes en bytes) vs json o csv.
+Integrado desde Python 2.5, no como postgres o mysql que requieren servidor y librerías externas.
 """
+# CHECK añadir tests solo para capa base de datos también 
 
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from app.exceptions import UserExistsError
+from app.exceptions import CollectionExistsError, UserExistsError
 
 # Siempre está en la raiz del proyecto, da igual donde se ejecute
 DB_PATH = Path(__file__).resolve().parent.parent / "picbox.db"
@@ -23,8 +29,33 @@ CREATE TABLE IF NOT EXISTS users (
     failed_attempts         INTEGER NOT NULL DEFAULT 0,
     locked_until            REAL NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS colecciones (
+    id          TEXT PRIMARY KEY, --único
+    owner_id    TEXT NOT NULL, -- id del usuario dueño
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL, -- time.time()
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+    UNIQUE (owner_id, name) -- un usuario no puede tener dos colecciones con el mismo nombre
+);
+
+CREATE TABLE IF NOT EXISTS images (
+    id                  TEXT PRIMARY KEY,
+    collection_id       TEXT NOT NULL,
+    owner_id            TEXT NOT NULL,
+    filename_enc        BLOB NOT NULL,
+    size_bytes          INTEGER NOT NULL,
+    sha256_ciphertext   TEXT NOT NULL,
+    wrapped_file_key    BLOB NOT NULL,
+    stored_path         TEXT NOT NULL,
+    created_at          REAL NOT NULL,
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (collection_id, owner_id) REFERENCES collections(id, owner_id) ON DELETE CASCADE
+);
+
 """
 
+# inicialización de la base de datos
 def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
     """Abre una conexión a la DB con las claves foráneas activadas."""
     connection = sqlite3.connect(db_path)
@@ -38,8 +69,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
         with connection:
             connection.executescript(SCHEMA)
 
+#CRUD users
 def create_user(user_id: str, username: str, salt_auth: bytes, auth_hash: bytes,
-                salt_kek: bytes, sign_public_key: bytes, sign_private_key_enc: bytes, db_path: Path = DB_PATH) -> None:
+                salt_kek: bytes, sign_public_key: bytes, sign_private_key_enc: bytes,
+                db_path: Path = DB_PATH) -> None:
     """Inserta un usuario. Lanza UserExistsError si el nombre ya está cogido."""
     try:
         with closing(get_connection(db_path)) as connection:
@@ -82,3 +115,118 @@ def reset_failed_attempts(user_id: str, db_path: Path = DB_PATH) -> None:
                 "WHERE id = ?",
                 (user_id,),
             )
+
+# CRUD colecciones
+def create_collection(collection_id: str, owner_id: str, name: str,
+                      created_at: float, db_path: Path = DB_PATH) -> None:
+    
+    try:
+        with closing(get_connection(db_path)) as connection:
+            with connection:
+                connection.execute(
+                    "INSERT INTO collections (id, owner_id, name, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (collection_id, owner_id, name, created_at),
+                )
+    except sqlite3.IntegrityError:
+        raise CollectionExistsError("Ya existe una colección con ese nombre") from None
+
+def get_collection(collection_id: str, owner_id: str,
+                   db_path: Path = DB_PATH) -> sqlite3.Row | None:
+    """Devuelve la colección si existe y es del usuario, o None."""
+    with closing(get_connection(db_path)) as connection:
+        return connection.execute(
+            "SELECT * FROM collections WHERE id = ? AND owner_id = ?",
+            (collection_id, owner_id),
+        ).fetchone()
+
+def list_collections_by_owner(owner_id: str,
+                              db_path: Path = DB_PATH) -> list[sqlite3.Row]:
+    """Devuelve las colecciones de un usuario, ordenadas siempre por fecha de creación."""
+    with closing(get_connection(db_path)) as connection:
+        return connection.execute(
+            "SELECT * FROM collections WHERE owner_id = ? ORDER BY created_at",
+            (owner_id,),
+        ).fetchall()
+
+def delete_collection(collection_id: str, owner_id: str,
+                      db_path: Path = DB_PATH) -> list[str]:
+    """Borra la colección y sus imágenes (CASCADE)
+ 
+    Devuelve las rutas de los archivos cifrados eliminados para 
+    que quien llame los borre (la base de datos no puede)
+    """
+    with closing(get_connection(db_path)) as connection:
+        with connection:
+            rows = connection.execute(
+                "SELECT stored_path FROM images WHERE collection_id = ? AND owner_id = ?",
+                (collection_id, owner_id),
+            ).fetchall()
+            connection.execute(
+                "DELETE FROM collections WHERE id = ? AND owner_id = ?",
+                (collection_id, owner_id),
+            )
+            return [row["stored_path"] for row in rows]
+
+#CRUD images
+def insert_image(image_id: str, collection_id: str, owner_id: str,
+                 encrypted_filename: bytes, size_bytes: int, sha256_ciphertext: str,
+                 wrapped_file_key: bytes, stored_path: str, created_at: float,
+                 db_path: Path = DB_PATH) -> None:
+    """Inserta bytes de una imagen ya cifrada y guardada en disco.
+ 
+    Lanza ValueError si la colección no existe, no es del usuario o el id ya existe.
+    """
+    try:
+        with closing(get_connection(db_path)) as connection:
+            with connection:
+                connection.execute(
+                    "INSERT INTO images (id, collection_id, owner_id, "
+                    "encrypted_filename, size_bytes, sha256_ciphertext, "
+                    "wrapped_file_key, stored_path, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (image_id, collection_id, owner_id, encrypted_filename,
+                     size_bytes, sha256_ciphertext, wrapped_file_key,
+                     stored_path, created_at),
+                )
+    except sqlite3.IntegrityError:
+        raise ValueError("Colección inexistente o imagen duplicada") from None
+
+def get_image(image_id: str, owner_id: str,
+              db_path: Path = DB_PATH) -> sqlite3.Row | None:
+    """Devuelve la imagen si existe y es del usuario, o None."""
+    with closing(get_connection(db_path)) as connection:
+        return connection.execute(
+            "SELECT * FROM images WHERE id = ? AND owner_id = ?",
+            (image_id, owner_id),
+        ).fetchone()
+
+def list_images_by_collection(collection_id: str,
+                              db_path: Path = DB_PATH) -> list[sqlite3.Row]:
+    """Devuelve las imágenes de una colección.
+
+    Ordena por `created_at, id` siempre: orden estable y reproducible, necesario
+    para que el manifiesto firmado produzca siempre los mismos bytes.
+    """
+    with closing(get_connection(db_path)) as connection:
+        return connection.execute(
+            "SELECT * FROM images WHERE collection_id = ? "
+            "ORDER BY created_at, id",
+            (collection_id,),
+        ).fetchall()
+
+def delete_image(image_id: str, owner_id: str, db_path: Path = DB_PATH) -> str | None:
+    """Borra la imagen. Devuelve la ruta del archivo para que se borre del disco, o None si no existía."""
+    with closing(get_connection(db_path)) as connection:
+        with connection:
+            row = connection.execute(
+                "SELECT stored_path FROM images WHERE id = ? AND owner_id = ?",
+                (image_id, owner_id),
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "DELETE FROM images WHERE id = ? AND owner_id = ?",
+                (image_id, owner_id),
+            )
+            return row["stored_path"]

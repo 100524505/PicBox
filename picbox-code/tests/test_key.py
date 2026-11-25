@@ -5,14 +5,17 @@ from crypto import aead, kdf
 
 def test_derive_kek_es_determinista():
     salt = kdf.gen_salt()
-    assert keys.derive_kek(b"pass", salt) == keys.derive_kek(b"pass", salt)
+    kek1 = keys.derive_kek(b"pass", salt)
+    kek2 = keys.derive_kek(b"pass", salt)
+    assert kek1 == kek2, "Misma contraseña y salt deben derivar la misma KEK"
 
 
 def test_wrap_y_unwrap_key():
     kek, clave = aead.gen_key(), aead.gen_key()
     aad = keys.aad_file_key("user-1", "img-1")
     blob = keys.wrap_key(kek, clave, aad)
-    assert keys.unwrap_key(kek, blob, aad) == clave
+    recuperada = keys.unwrap_key(kek, blob, aad)
+    assert recuperada == clave, "La clave desenvuelta debe coincidir con la original"
 
 
 def test_kek_incorrecta_se_rechaza():

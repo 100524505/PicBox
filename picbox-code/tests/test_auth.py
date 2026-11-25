@@ -1,7 +1,20 @@
-import pytest
-from app import auth
-from app.exceptions import InvalidUsernameError, WeakPasswordError
+from contextlib import closing 
 
+import pytest
+from app import auth, db, keys
+from app.exceptions import (AccountLockedError, AuthError,
+                            InvalidUsernameError, UserExistsError,
+                            WeakPasswordError)
+from crypto import firmas
+
+PASSWORD = "password-big-123456789"
+
+# Crear DB temporal, no toca la real
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "test.db"  
+    db.init_db(path)
+    return path
 
 def test_username_se_normaliza():
     normalizado = auth._check_username("  User_01 ")
@@ -40,3 +53,140 @@ def test_password_no_es_texto():
 def test_password_con_el_nombre_de_usuario():
     with pytest.raises(WeakPasswordError):
         auth._check_password("clave-secreta-USER-123", "user")
+
+def test_register_guarda_usuario(db_path):
+    auth.register("User1, PASSWORD", db_path)
+    user = db.get_user("user1", db_path)
+    assert user is not None, "El usuario debe existir con el nombre normalizado"
+    assert len(user["salt_auth"]) == 16 and len(user["salt_kek"]) == 16, "Ambas sales deben medir 16 bytes"
+    assert user["salt_auth"] != user["salt_kek"], "Las dos sales deben ser distintas"
+    assert len(user["auth_hash"]) == 32, "El hash de autenticación debe medir 32 bytes"
+    assert len(user["sign_public_key"]) == 32, "La clave pública de firma debe medir 32 bytes"
+    assert user["failed_attempts"] == 0, "El contador de intentos fallidos debe empezar a 0"
+
+def test_register_no_guarda_la_password_en_claro(db_path):
+    auth.register("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    guardado = b"".join(bytes(user[c]) for c in (
+        "salt_auth", "auth_hash", "salt_kek", "sign_public_key",
+        "sign_private_key_enc"))
+    assert PASSWORD.encode() not in guardado, "La contraseña en claro no debe guardarse en la base de datos"
+
+def test_register_clave_de_firma_se_recupera_con_la_password(db_path):
+    auth.register("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    kek = keys.derive_kek(PASSWORD.encode(), user["salt_kek"])
+    privada = keys.unwrap_key(
+        kek, user["sign_private_key_enc"], keys.aad_sign_key(user["id"]))
+    firma = firmas.firmar_mensaje(privada, b"hola", "prueba")
+    resultado = firmas.verify(user["sign_public_key"], b"hola", firma, "prueba")
+    assert resultado is True, "La clave privada recuperada debe producir firmas válidas"
+
+def test_dos_usuarios_con_la_misma_password_guardan_datos_distintos(db_path):
+    auth.register("user1", PASSWORD, db_path)
+    auth.register("user2", PASSWORD, db_path)
+    u1, u2 = db.get_user("user1", db_path), db.get_user("user2", db_path)
+    assert u1["auth_hash"] != u2["auth_hash"], "Cada usuario debe tener su propia sal y hash"
+
+def test_register_usuario_repetido(db_path):
+    auth.register("user1", PASSWORD, db_path)
+    for repetido in ["user1", "USER1", " User1 "]:
+        with pytest.raises(UserExistsError):
+            auth.register(repetido, PASSWORD, db_path)
+
+def test_register_password_debil_no_crea_usuario(db_path):
+    with pytest.raises(WeakPasswordError):
+        auth.register("user1", "corta", db_path)
+    assert db.get_user("user1", db_path) is None, "No debe crearse el usuario si la contraseña es débil"
+
+def test_register_usuario_invalido_no_crea_nada(db_path):
+    with pytest.raises(InvalidUsernameError):
+        auth.register("user1;drop", PASSWORD, db_path)
+
+# Crear usuario
+@pytest.fixture
+def usuario(db_path):
+    """Un usuario 'user1' ya registrado."""
+    auth.register("user1", PASSWORD, db_path)
+    return "user1"
+
+def _fallar(n, db_path):
+    """Hace n intentos de login con contraseña incorrecta."""
+    for _ in range(n):
+        with pytest.raises(AuthError):
+            auth.login("user1", "contraseña-incorrecta-123", db_path)
+
+def test_login_correcto_devuelve_sesion(db_path, usuario):
+    session = auth.login("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    assert session.user_id == user["id"], "La sesión debe contener el ID del usuario"
+    assert session.username == "user1", "La sesión debe contener el nombre normalizado"
+    assert session.sign_public_key == user["sign_public_key"], "La clave pública de la sesión debe coincidir con la guardada"
+    assert len(session.kek) == 32, "La KEK de sesión debe medir 32 bytes"
+    assert len(session.sign_private_key) == 32, "La clave privada de sesión debe medir 32 bytes"
+    firma = firmas.firmar_mensaje(session.sign_private_key, b"hola", "prueba")
+    resultado = firmas.verify(session.sign_public_key, b"hola", firma, "prueba")
+    assert resultado is True, "La clave privada de la sesión debe generar firmas válidas"
+
+def test_login_no_distingue_mayusculas_en_el_usuario(db_path, usuario):
+    session = auth.login(" USER1 ", PASSWORD, db_path)
+    assert session.username == "user1", "El login debe normalizar mayúsculas y espacios del usuario"
+
+def test_la_sesion_no_muestra_las_claves(db_path, usuario):
+    session = auth.login("user1", PASSWORD, db_path)
+    assert repr(session.kek) not in repr(session), "repr no debe mostrar la KEK"
+    assert repr(session.sign_private_key) not in repr(session), "repr no debe mostrar la clave privada"
+
+def test_login_password_incorrecta(db_path, usuario):
+    with pytest.raises(AuthError):
+        auth.login("user1", "contraseña-incorrecta-123", db_path)
+    user = db.get_user("user1", db_path)
+    assert user["failed_attempts"] == 1, "Un fallo de login debe incrementar el contador de intentos"
+
+def test_usuario_inexistente_da_el_mismo_error_que_password_incorrecta(db_path, usuario):
+    with pytest.raises(AuthError) as inexistente:
+        auth.login("nadie", PASSWORD, db_path)
+    with pytest.raises(AuthError) as incorrecta:
+        auth.login("user1", "contraseña-incorrecta-123", db_path)
+    assert str(inexistente.value) == str(incorrecta.value), \
+        "El mensaje no debe revelar si el usuario existe"
+
+def test_login_con_entradas_mal_formadas(db_path, usuario):
+    entradas = [
+        ("user1;drop", PASSWORD),
+        ("user1", ""),
+        ("user1", None),
+        (None, PASSWORD),
+    ]
+    for username, password in entradas:
+        with pytest.raises(AuthError):
+            auth.login(username, password, db_path)
+
+def test_bloqueo_tras_demasiados_intentos(db_path, usuario):
+    _fallar(auth.MAX_FAILED_ATTEMPTS, db_path)
+    with pytest.raises(AccountLockedError):
+        auth.login("user1", PASSWORD, db_path)  # ni con la contraseña correcta
+
+def test_el_bloqueo_expira(db_path, usuario, monkeypatch):
+    monkeypatch.setattr(auth, "LOCK_SECONDS", 0)  # el bloqueo dura 0 segundos
+    _fallar(auth.MAX_FAILED_ATTEMPTS, db_path)
+    session = auth.login("user1", PASSWORD, db_path)
+    assert session.username == "user1", "El login debe funcionar una vez expirado el tiempo de bloqueo"
+
+def test_login_correcto_pone_a_cero_los_intentos(db_path, usuario):
+    _fallar(2, db_path)
+    auth.login("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    assert user["failed_attempts"] == 0, "Un login correcto debe reiniciar el contador de fallos a 0"
+
+def test_clave_de_firma_manipulada_se_rechaza(db_path, usuario):
+    user = db.get_user("user1", db_path)
+    manipulada = bytearray(user["sign_private_key_enc"])
+    manipulada[-1] ^= 1  # cambia un bit del tag
+    with closing(db.get_connection(db_path)) as connection:
+        with connection:
+            connection.execute(
+                "UPDATE users SET sign_private_key_enc = ? WHERE id = ?",
+                (bytes(manipulada), user["id"]))
+    with pytest.raises(AuthError):
+        auth.login("user1", PASSWORD, db_path)

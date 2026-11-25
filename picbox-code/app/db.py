@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS images (
     stored_path         TEXT NOT NULL,
     created_at          REAL NOT NULL,
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
-    FOREIGN KEY (collection_id, owner_id) REFERENCES collections(id, owner_id) ON DELETE CASCADE
+    FOREIGN KEY (collection_id) REFERENCES colecciones(id) ON DELETE CASCADE
 );
 
 """
@@ -124,7 +124,7 @@ def create_collection(collection_id: str, owner_id: str, name: str,
         with closing(get_connection(db_path)) as connection:
             with connection:
                 connection.execute(
-                    "INSERT INTO collections (id, owner_id, name, created_at) "
+                    "INSERT INTO colecciones (id, owner_id, name, created_at) "
                     "VALUES (?, ?, ?, ?)",
                     (collection_id, owner_id, name, created_at),
                 )
@@ -136,7 +136,7 @@ def get_collection(collection_id: str, owner_id: str,
     """Devuelve la colección si existe y es del usuario, o None."""
     with closing(get_connection(db_path)) as connection:
         return connection.execute(
-            "SELECT * FROM collections WHERE id = ? AND owner_id = ?",
+            "SELECT * FROM colecciones WHERE id = ? AND owner_id = ?",
             (collection_id, owner_id),
         ).fetchone()
 
@@ -145,7 +145,7 @@ def list_collections_by_owner(owner_id: str,
     """Devuelve las colecciones de un usuario, ordenadas siempre por fecha de creación."""
     with closing(get_connection(db_path)) as connection:
         return connection.execute(
-            "SELECT * FROM collections WHERE owner_id = ? ORDER BY created_at",
+            "SELECT * FROM colecciones WHERE owner_id = ? ORDER BY created_at",
             (owner_id,),
         ).fetchall()
 
@@ -163,14 +163,14 @@ def delete_collection(collection_id: str, owner_id: str,
                 (collection_id, owner_id),
             ).fetchall()
             connection.execute(
-                "DELETE FROM collections WHERE id = ? AND owner_id = ?",
+                "DELETE FROM colecciones WHERE id = ? AND owner_id = ?",
                 (collection_id, owner_id),
             )
             return [row["stored_path"] for row in rows]
 
 #CRUD images
 def insert_image(image_id: str, collection_id: str, owner_id: str,
-                 encrypted_filename: bytes, size_bytes: int, sha256_ciphertext: str,
+                 filename_enc: bytes, size_bytes: int, sha256_ciphertext: str,
                  wrapped_file_key: bytes, stored_path: str, created_at: float,
                  db_path: Path = DB_PATH) -> None:
     """Inserta bytes de una imagen ya cifrada y guardada en disco.
@@ -182,10 +182,10 @@ def insert_image(image_id: str, collection_id: str, owner_id: str,
             with connection:
                 connection.execute(
                     "INSERT INTO images (id, collection_id, owner_id, "
-                    "encrypted_filename, size_bytes, sha256_ciphertext, "
+                    "filename_enc, size_bytes, sha256_ciphertext, "
                     "wrapped_file_key, stored_path, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (image_id, collection_id, owner_id, encrypted_filename,
+                    (image_id, collection_id, owner_id, filename_enc,
                      size_bytes, sha256_ciphertext, wrapped_file_key,
                      stored_path, created_at),
                 )

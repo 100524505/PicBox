@@ -1,5 +1,6 @@
 """Registro y autenticación de usuarios."""
 
+from pathlib import Path
 import time
 import uuid
 import re

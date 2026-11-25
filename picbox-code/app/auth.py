@@ -24,6 +24,7 @@ class Session:
     """Sesión de un usuario autenticado. Vive solo en memoria."""
     user_id: str
     username: str
+    sign_public_key: bytes
     kek: bytes = field(repr=False)
     sign_private_key: bytes = field(repr=False)
 

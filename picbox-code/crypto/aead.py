@@ -53,4 +53,5 @@ def decrypt(key: bytes, data: bytes, associated_data: bytes) -> bytes:
         return aesgcm.decrypt(nonce, cipherytag, associated_data)
     except InvalidTag:
         raise DecryptionError("Verificación fallida") from None
-        
+
+#comentario de prueba

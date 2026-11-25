@@ -28,10 +28,11 @@ def unwrap_key(kek: bytes, blob: bytes, aad: bytes) -> bytes:
 def aad_sign_key(user_id: str) -> bytes:
     return b"picbox:signkey:v1|" + user_id.encode("utf-8")
 
-
 def aad_file_key(owner_id: str, image_id: str) -> bytes:
     return b"picbox:filekey:v1|" + f"{owner_id}|{image_id}".encode("utf-8")
 
-
 def aad_image(owner_id: str, image_id: str) -> bytes:
     return b"picbox:image:v1|" + f"{owner_id}|{image_id}".encode("utf-8")
+
+def aad_image_filename(owner_id: str, image_id: str) -> bytes:
+    return b"picbox:filename:v1|" + f"{owner_id}|{image_id}".encode("utf-8")

@@ -34,5 +34,11 @@ def aad_file_key(owner_id: str, image_id: str) -> bytes:
 def aad_image(owner_id: str, image_id: str) -> bytes:
     return b"picbox:image:v1|" + f"{owner_id}|{image_id}".encode("utf-8")
 
-def aad_image_filename(owner_id: str, image_id: str) -> bytes:
+def aad_image_name(owner_id: str, image_id: str) -> bytes:
     return b"picbox:filename:v1|" + f"{owner_id}|{image_id}".encode("utf-8")
+
+def aad_enc_key(user_id: str) -> bytes:
+    return b"picbox:enckey:v1|" + user_id.encode("utf-8")
+
+def aad_export_key(sender_id: str, export_id: str, image_id: str) -> bytes:
+    return b"picbox:exportkey:v1|" + f"{sender_id}|{export_id}|{image_id}".encode("utf-8")

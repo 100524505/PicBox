@@ -16,6 +16,9 @@ class AuthError(Exception):
 class AccountLockedError(Exception):
     """Cuenta bloqueada temporalmente por demasiados intentos fallidos."""
 
+class UserNotFoundError(Exception):
+    """El usuario no existe."""
+
 
 #Errores de colecciones e imágenes
 class CollectionExistsError(Exception):

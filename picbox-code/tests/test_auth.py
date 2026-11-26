@@ -1,3 +1,5 @@
+########## CAMBIAR ##########
+
 from contextlib import closing 
 
 import pytest
@@ -7,7 +9,7 @@ from app.exceptions import (AccountLockedError, AuthError,
                             WeakPasswordError)
 from crypto import firmas
 
-PASSWORD = "password-big-123456789"
+PASSWORD = "frase-muy-larga-2417"
 
 # Crear DB temporal, no toca la real
 @pytest.fixture
@@ -36,26 +38,81 @@ def test_password_valida():
 
 
 def test_limites_de_longitud_de_password():
-    auth._check_password("x" * auth.MIN_PASSWORD_LENGTH, "user")
-    auth._check_password("x" * auth.MAX_PASSWORD_LENGTH, "user")
+    auth._check_password("x" * auth.PASSWORD_MIN_LENGTH, "user")
+    auth._check_password("x" * auth.PASSWORD_MAX_LENGTH, "user")
     with pytest.raises(WeakPasswordError):
-        auth._check_password("x" * (auth.MIN_PASSWORD_LENGTH - 1), "user")
+        auth._check_password("x" * (auth.PASSWORD_MIN_LENGTH - 1), "user")
     with pytest.raises(WeakPasswordError):
-        auth._check_password("x" * (auth.MAX_PASSWORD_LENGTH + 1), "user")
-
+        auth._check_password("x" * (auth.PASSWORD_MAX_LENGTH + 1), "user")
 
 def test_password_no_es_texto():
     for password in [None, 123456789012345678]:
         with pytest.raises(WeakPasswordError):
             auth._check_password(password, "user")
 
+def test_password_con_palabra_prohibida():
+    prohibidas = [
+        "mi-Password-muy-larga-x", "mi-CONTRASEÑA-muy-larga-x",
+        "mi-contrasena-muy-larga-x", "clave-admin-muy-larga-x",
+        "mi-PicBox-muy-larga-x",
+    ]
+    for password in prohibidas:
+        with pytest.raises(WeakPasswordError, match="palabras comunes"):
+            auth._check_password(password, "user")
 
-def test_password_con_el_nombre_de_usuario():
-    with pytest.raises(WeakPasswordError):
-        auth._check_password("clave-secreta-USER-123", "user")
+def test_password_con_secuencia_de_numeros():
+    con_secuencia = [
+        "frase-larga-segura-1234", "frase-larga-segura-4321",
+        "12345-frase-larga-segura", "frase-larga-segura-98765",
+    ]
+    for password in con_secuencia:
+        with pytest.raises(WeakPasswordError, match="secuencias"):
+            auth._check_password(password, "user")
+
+def test_password_con_numeros_no_consecutivos_es_valida():
+    validas = [
+        "frase-larga-segura-1357",   # números no consecutivos
+        "frase-larga-123-con-casa",  # solo 3 seguidos
+        "frase-12-larga-34-segura",  # separados por letras
+        "frase-larga-segura-1243",   # no es una racha continua
+    ]
+    for password in validas:
+        auth._check_password(password, "user")  # no lanza nada
+
+def test_password_secuencia_se_reinicia_con_una_letra():
+    assert auth._password_contiene_secuencia("12a34") is False, "Una letra debe cortar la secuencia"
+    assert auth._password_contiene_secuencia("1234") is True, "1234 es una secuencia ascendente"
+    assert auth._password_contiene_secuencia("9876") is True, "9876 es una secuencia descendente"
+    assert auth._password_contiene_secuencia("123") is False, "Con 3 dígitos aún no es secuencia"
+
+USUARIO_LARGO = "maria.garcia.lopez"
+
+def test_password_igual_al_usuario_o_con_numeros():
+    iguales = [
+        USUARIO_LARGO, "maria.garcia.lopez1", "1maria.garcia.lopez",
+        "MARIA.GARCIA.LOPEZ2025", "9maria.garcia.lopez7",
+    ]
+    for password in iguales:
+        with pytest.raises(WeakPasswordError, match="nombre de usuario"):
+            auth._check_password(password, USUARIO_LARGO)
+
+def test_password_que_solo_contiene_el_usuario_es_valida():
+    validas = ["mi-maria.garcia.lopez-x", "maria.garcia.lopez-segura"]
+    for password in validas:
+        auth._check_password(password, USUARIO_LARGO)  # no lanza nada
+
+def test_usuario_con_numeros_en_el_nombre():
+    with pytest.raises(WeakPasswordError, match="nombre de usuario"):
+        auth._check_password("anamaria2000999", "anamaria2000")
+
+def test_register_con_password_prohibida_no_crea_usuario(db_path):
+    for password in ["mi-password-larga-segura", "frase-larga-segura-1234"]:
+        with pytest.raises(WeakPasswordError):
+            auth.register("user1", password, db_path)
+    assert db.get_user("user1", db_path) is None, "No debe crearse el usuario si la política no se cumple"
 
 def test_register_guarda_usuario(db_path):
-    auth.register("User1, PASSWORD", db_path)
+    auth.register("User1", PASSWORD, db_path)
     user = db.get_user("user1", db_path)
     assert user is not None, "El usuario debe existir con el nombre normalizado"
     assert len(user["salt_auth"]) == 16 and len(user["salt_kek"]) == 16, "Ambas sales deben medir 16 bytes"
@@ -148,8 +205,7 @@ def test_usuario_inexistente_da_el_mismo_error_que_password_incorrecta(db_path, 
         auth.login("nadie", PASSWORD, db_path)
     with pytest.raises(AuthError) as incorrecta:
         auth.login("user1", "contraseña-incorrecta-123", db_path)
-    assert str(inexistente.value) == str(incorrecta.value), \
-        "El mensaje no debe revelar si el usuario existe"
+    assert str(inexistente.value) == str(incorrecta.value), "El mensaje no debe revelar si el usuario existe"
 
 def test_login_con_entradas_mal_formadas(db_path, usuario):
     entradas = [

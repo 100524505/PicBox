@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS users (
     salt_kek                BLOB NOT NULL,
     sign_public_key         BLOB NOT NULL,
     sign_private_key_enc    BLOB NOT NULL,
+    enc_public_key          BLOB NOT NULL,
+    enc_private_key_enc     BLOB NOT NULL,
     failed_attempts         INTEGER NOT NULL DEFAULT 0,
     locked_until            REAL NOT NULL DEFAULT 0
 );
@@ -72,6 +74,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
 #CRUD users
 def create_user(user_id: str, username: str, salt_auth: bytes, auth_hash: bytes,
                 salt_kek: bytes, sign_public_key: bytes, sign_private_key_enc: bytes,
+                enc_public_key: bytes, enc_private_key_enc: bytes,
                 db_path: Path = DB_PATH) -> None:
     """Inserta un usuario. Lanza UserExistsError si el nombre ya está cogido."""
     try:
@@ -79,10 +82,12 @@ def create_user(user_id: str, username: str, salt_auth: bytes, auth_hash: bytes,
             with connection:
                 connection.execute(
                     "INSERT INTO users (id, username, salt_auth, auth_hash, "
-                    "salt_kek, sign_public_key, sign_private_key_enc) "
+                    "salt_kek, sign_public_key, sign_private_key_enc, " \
+                    "enc_public_key, enc_private_key_enc) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (user_id, username, salt_auth, auth_hash, salt_kek,
-                     sign_public_key, sign_private_key_enc),
+                     sign_public_key, sign_private_key_enc, 
+                     enc_public_key, enc_private_key_enc),
                 )
     except sqlite3.IntegrityError:
         raise UserExistsError("El usuario ya existe") from None

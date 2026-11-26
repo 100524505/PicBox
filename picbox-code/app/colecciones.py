@@ -58,6 +58,7 @@ EXPORT_PASSWORD_MIN_LENGTH = 12
 MAX_EXPORT_IMAGES = 1000
 
 MANIFEST_VERSION = 1
+SUPPORTED_MANIFEST_VERSIONS = {1} # en caso de añadir más versiones, las antiguas siguen siendo soportadas
 MANIFEST_NAME = "manifest.json"
 SIGNATURE_NAME = "manifest.sig"
 
@@ -77,6 +78,8 @@ def _unb64(text: str) -> bytes:
 def _canonical_json(obj: dict) -> bytes:
     """Serialización uniforme: ordena las claves alfabéticamente y elimina los espacios innecesarios.
     Evita que dos exportaciones del mismo manifiesto generen bytes distintos y por tanto firmas distintas.
+    Actualmente no necesario, pero si en el futuro se necesitase reproducibilidad exacta del manifiesto es importante 
+    asegurar que el orden no dependerá de la inserción de las claves en el diccionario
     """
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -171,15 +174,349 @@ def list_collections(session) -> list[dict]:
     return result
 
 def delete_collection(session, collection_id: str) -> None:
-    """Borra la colección, imágenes y archivos cifrados.
-    La BD devuelve las rutas de los .enc; este módulo los elimina.
-    db.py no toca el sistema de ficheros.
+    """Borra la colección, imágenes y archivos cifrados
+    Elimina lo que está en las rutas que devuelve la BD
     """
     _get_collection(session, collection_id)
     for stored_path in db.delete_collection(collection_id, session.user_id):
         _remove_file(stored_path)
 
 #CRUD imágenes
+def add_image(session, collection_id: str, filename: str,
+              image_bytes: bytes) -> str:
+    """Cifra, guarda una imagen en una colección y devuelve el id.
+    """
+    filename = _clean_text(filename, FILENAME_MAX_LENGTH, "El nombre del archivo")
+    if not isinstance(image_bytes, bytes) or not 0 < len(image_bytes) <= MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"La imagen debe ser bytes y pesar como máximo {MAX_IMAGE_BYTES} bytes"
+        )
+    _get_collection(session, collection_id)
+
+    owner_id = session.user_id
+    image_id = str(uuid.uuid4())
+    file_key = aead.gen_key()  # una clave nueva por imagen
+
+    # AAD distintos para contenido y nombre: aunque compartan file_key,
+    # el ciphertext de uno no se puede usar como ciphertext del otro.
+    ciphertext = aead.encrypt(
+        file_key, image_bytes,
+        keys.aad_image(owner_id, image_id),
+    )
+    encrypted_filename = aead.encrypt(
+        file_key, filename.encode("utf-8"),
+        keys.aad_image_name(owner_id, image_id),
+    )
+    wrapped_file_key = keys.wrap_key(
+        session.kek, file_key,
+        keys.aad_file_key(owner_id, image_id),
+    )
+
+    # Si insertar la fila falla se borra el archivo para no dejar archivos "no registrados" en disco.
+    stored_path = f"{image_id}.enc"
+    _write_file(stored_path, ciphertext)
+    try:
+        db.insert_image(
+            image_id, collection_id, owner_id, encrypted_filename,
+            len(image_bytes),
+            hashlib.sha256(ciphertext).hexdigest(),
+            wrapped_file_key, stored_path, time.time(),
+        )
+    except Exception:
+        _remove_file(stored_path)
+        raise
+    return image_id
 
 
-#Manifesto y exportación
+def list_images(session, collection_id: str) -> list[dict]:
+    """Genera una lista delas imágenes de una colección con su nombre descifrado
+    Si una falla, esa se muestra como corrupta y se sigue añadiendo a la lista las demás
+    """
+    _get_collection(session, collection_id)
+    images = []
+    for row in db.list_images_by_collection(collection_id):
+        try:
+            file_key = _unwrap_file_key(session, row)
+            filename = aead.decrypt(
+                file_key, row["filename_enc"],
+                keys.aad_image_name(session.user_id, row["id"]),
+            ).decode("utf-8")
+        except Exception:
+            filename = "<no descifrable>"
+        images.append({
+            "id": row["id"],
+            "filename": filename,
+            "size_bytes": row["size_bytes"],
+            "created_at": row["created_at"],
+        })
+    return images
+
+def read_image(session, image_id: str) -> tuple[str, bytes]:
+    """Descifra una imagen. Devuelve (nombre, bytes) si todo va bien
+    Verifica el hash antes de descifrar y si ha sido alterado falla. 
+    """
+    row = db.get_image(image_id, session.user_id)
+    if row is None:
+        raise ImageNotFoundError("La imagen no existe")
+
+    ciphertext = _read_file(row["stored_path"])
+
+    # integridad del fichero antes de tocar claves
+    if hashlib.sha256(ciphertext).hexdigest() != row["sha256_ciphertext"]:
+        raise ManifestError(
+            "El fichero cifrado no coincide con el sha256 almacenado"
+        )
+
+    file_key = _unwrap_file_key(session, row)
+    image_bytes = aead.decrypt(
+        file_key, ciphertext,
+        keys.aad_image(session.user_id, image_id),
+    )
+    filename = aead.decrypt(
+        file_key, row["filename_enc"],
+        keys.aad_image_name(session.user_id, image_id),
+    ).decode("utf-8")
+    return filename, image_bytes
+
+
+def delete_image(session, image_id: str) -> None:
+    """Borra la imagen y su archivo cifrado"""
+    stored_path = db.delete_image(image_id, session.user_id)
+    if stored_path is None:
+        raise ImageNotFoundError("La imagen no existe")
+    _remove_file(stored_path)
+
+
+# Manifiesto y exportación
+def build_manifest(session, collection_id: str, export_key: bytes,
+                   kdf_salt: bytes,
+                   image_ids: list[str] | None = None) -> dict:
+    """Construye el manifiesto de una colección (o subconjunto de imágenes que se quiere compartir)
+    El manifiesto refleja el estado real de los ficheros cifrados en disco, no lo que haya en la BD
+    """
+    collection = _get_collection(session, collection_id)
+    rows = db.list_images_by_collection(collection_id)
+
+    if image_ids is not None:
+        wanted = set(image_ids)
+        rows = [row for row in rows if row["id"] in wanted]
+        if len(rows) != len(wanted):
+            raise ImageNotFoundError("Alguna imagen no pertenece a la colección")
+
+    if not rows:
+        raise ManifestError("No hay imágenes que exportar")
+    if len(rows) > MAX_EXPORT_IMAGES:
+        raise ManifestError(
+            f"No se pueden exportar más de {MAX_EXPORT_IMAGES} imágenes a la vez"
+        )
+
+    export_id = str(uuid.uuid4())
+    entries = []
+    for row in rows:
+        ciphertext = _read_file(row["stored_path"])
+        file_key = _unwrap_file_key(session, row)
+
+        # En vez de encriptar los archivos usando la file KEK del usuario que envía, se usa una clave de exportación
+        # si no, el receptor tendría la contraseña de todas las imágenes del remitente 
+        export_wrapped_key = keys.wrap_key(
+            export_key, file_key,
+            keys.aad_export_key(session.user_id, export_id, row["id"]),
+        )
+        entries.append({
+            "id": row["id"],
+            "sha256": hashlib.sha256(ciphertext).hexdigest(),
+            "size": len(ciphertext),
+            "encrypted_filename": _b64(row["filename_enc"]),
+            "wrapped_file_key": _b64(export_wrapped_key),
+        })
+
+    return {
+        "version": MANIFEST_VERSION,
+        "export_id": export_id,
+        "sender_id": session.user_id,
+        "sender_username": session.username,
+        "collection_id": collection["id"],   # informativo, no se reutiliza al importar
+        "collection_name": collection["name"],
+        "created_at": time.time(),
+        "kdf_salt": _b64(kdf_salt),
+        "images": entries,
+    }
+
+
+def _manifest_context(sender_id: str, export_id: str) -> str:
+    """Liga la firma a la exportación concreta, no solo al remitente
+    La firma de una exportación no vale para otra aunque el contenido coincida
+    """
+    return (f"manifest:{sender_id}:{export_id}")
+
+
+def sign_manifest(session, manifest: dict) -> tuple[bytes, bytes]:
+    """Serializa canónicamente y firma. Devuelve (bytes_canónicos, firma)
+    """
+    manifest_bytes = _canonical_json(manifest)
+    signature = firmas.firmar_mensaje(
+        session.sign_private_key,
+        manifest_bytes,
+        _manifest_context(session.user_id, manifest["export_id"]),
+    )
+    return manifest_bytes, signature
+
+
+def verify_manifest(public_key: bytes, manifest_bytes: bytes,
+                    signature: bytes, context: str) -> None:
+    """ Verifica la firma y lanza ManifestError si no es válida """
+    if not firmas.verify(public_key, manifest_bytes, signature, context):
+        raise ManifestError("La firma del manifiesto no es válida")
+
+
+def _parse_manifest(manifest_bytes: bytes) -> dict:
+    """ Valida la estructura del manifiesto """
+    try:
+        manifest = json.loads(manifest_bytes)
+    except ValueError as exc:
+        raise ManifestError("Manifiesto ilegible") from exc
+
+    if not isinstance(manifest, dict) or manifest.get("version") not in SUPPORTED_MANIFEST_VERSIONS:
+        raise ManifestError("Versión de manifiesto no soportada")
+
+    for field in ("export_id", "sender_id", "sender_username",
+                  "collection_name", "kdf_salt"):
+        if not isinstance(manifest.get(field), str):
+            raise ManifestError(f"Manifiesto sin el campo '{field}'") # la seguridad reside en la firma, no en la oscuridad sobre los campos
+
+    _check_uuid(manifest["export_id"])
+    if len(_unb64(manifest["kdf_salt"])) != kdf.SALT_LENGTH:
+        raise ManifestError("Salt del manifiesto no válida")
+
+    images = manifest.get("images")
+    if not isinstance(images, list) or not 1 <= len(images) <= MAX_EXPORT_IMAGES:
+        raise ManifestError("Lista de imágenes no válida")
+
+    # comprobamos que no hay imágenes repetidas y que cada entrada tiene los campos correctos
+    seen: set[str] = set()
+    for entry in images:
+        if not isinstance(entry, dict):
+            raise ManifestError("Entrada de imagen no válida")
+        for field in ("id", "sha256", "encrypted_filename", "wrapped_file_key"):
+            if not isinstance(entry.get(field), str):
+                raise ManifestError(f"Entrada de imagen sin el campo '{field}'")
+        if not isinstance(entry.get("size"), int):
+            raise ManifestError("Entrada de imagen sin tamaño")
+        _check_uuid(entry["id"])
+        if entry["id"] in seen:
+            raise ManifestError("Imagen repetida en el manifiesto")
+        seen.add(entry["id"])
+
+    return manifest
+
+def export_collection(session, collection_id: str, export_path, password: str, image_ids: list[str] | None = None) -> Path:
+    """Exporta una colección (o parte de ella) a un paquete .zip firmado """
+    password_bytes = _check_export_password(password)
+    kdf_salt = kdf.gen_salt()
+    export_key = kdf.derive_key(password_bytes, kdf_salt)
+
+    manifest = build_manifest(session, collection_id, export_key, kdf_salt, image_ids)
+    manifest_bytes, signature = sign_manifest(session, manifest)
+
+    export_path = Path(export_path)
+    if export_path.exists():
+        raise ValueError("El archivo de exportación ya existe")
+
+    try:
+        with zipfile.ZipFile(export_path, "x", zipfile.ZIP_STORED) as package:
+            package.writestr(MANIFEST_NAME, manifest_bytes)
+            package.writestr(SIGNATURE_NAME, signature)
+            for entry in manifest["images"]:
+                row = db.get_image(entry["id"], session.user_id)
+                ciphertext = _read_file(row["stored_path"])
+                # Si un .enc cambió entre build_manifest y ahora, abortamos:
+                # el manifiesto firmado ya no refleja el estado real.
+                if hashlib.sha256(ciphertext).hexdigest() != entry["sha256"]:
+                    raise ManifestError("Una imagen cambió durante la exportación")
+                package.writestr(f"images/{entry['id']}.enc", ciphertext)
+    except Exception:
+        export_path.unlink(missing_ok=True)
+        raise
+    return export_path
+
+
+def import_collection(session, package_path, password: str,
+                      new_name: str | None = None) -> str:
+    """Importa un paquete como colección nueva del usuario y devuelve su id
+    Lee el manifiesto y la firma del ZIP, valida la estructura, la firma y las imágenes y las descifra y
+    si algo falla borra toda la colección y lanza ManifestError
+    """
+    password_bytes = _check_export_password(password)
+    try:
+        with zipfile.ZipFile(package_path) as package:
+            manifest_bytes = package.read(MANIFEST_NAME)
+            signature = package.read(SIGNATURE_NAME)
+            manifest = _parse_manifest(manifest_bytes)
+
+            # Clave pública del remitente DESDE LA BD, nunca del paquete.
+            # Sin esto, un atacante firmaría con su clave y pondría su
+            # clave pública en el paquete: la verificación siempre pasaría.
+            sender = db.get_user(manifest["sender_username"])
+            if sender is None or sender["id"] != manifest["sender_id"]:
+                raise ManifestError("Remitente desconocido")
+
+            verify_manifest(
+                sender["sign_public_key"],
+                manifest_bytes, signature,
+                _manifest_context(manifest["sender_id"], manifest["export_id"]),
+            )
+
+            collection_id = _import_images(
+                session, package, manifest, password_bytes, new_name
+            )
+    except (zipfile.BadZipFile, KeyError) as exc:
+        raise ManifestError("Paquete de exportación no válido") from exc
+
+    return collection_id
+
+
+def _import_images(session, package, manifest: dict, password_bytes: bytes,
+                   new_name: str | None) -> str:
+    """Descifra las imágenes del paquete y las guarda con las claves del usuario."""
+    sender_id = manifest["sender_id"]
+    export_id = manifest["export_id"]
+    export_key = kdf.derive_key(password_bytes, _unb64(manifest["kdf_salt"]))
+
+    name = new_name if new_name is not None else manifest["collection_name"]
+    collection_id = create_collection(session, name)
+    try:
+        for entry in manifest["images"]:
+            image_id = entry["id"]
+
+            # Comprobar tamaño ANTES de leer los bytes del ZIP para no cargar en memoria una imagen de varios GB.
+            info = package.getinfo(f"images/{image_id}.enc")
+            max_ciphertext = MAX_IMAGE_BYTES + aead.NONCE_LENGTH + aead.TAG_LENGTH
+            if info.file_size != entry["size"] or entry["size"] > max_ciphertext:
+                raise ManifestError("Tamaño de imagen no válido")
+
+            ciphertext = package.read(info)
+            if hashlib.sha256(ciphertext).hexdigest() != entry["sha256"]:
+                raise ManifestError("La imagen no coincide con el manifiesto")
+
+            # unwrap de la file_key con la export_key (AAD del export_id)
+            file_key = keys.unwrap_key(
+                export_key, _unb64(entry["wrapped_file_key"]),
+                keys.aad_export_key(sender_id, export_id, image_id),
+            )
+            # descifrar con los AAD originales del remitente
+            image_bytes = aead.decrypt(
+                file_key, ciphertext,
+                keys.aad_image(sender_id, image_id),
+            )
+            filename = aead.decrypt(
+                file_key, _unb64(entry["encrypted_filename"]),
+                keys.aad_image_name(sender_id, image_id),
+            ).decode("utf-8")
+
+            # re-cifrar con las claves del importador
+            add_image(session, collection_id, filename, image_bytes)
+    except Exception:
+        # Rollback: si algo falla a mitad, no dejamos colección a medias.
+        delete_collection(session, collection_id)
+        raise
+    return collection_id

@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import hmac
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from . import aead, kdf
 from .exceptions import CryptoError
 
 # Constantes
-CA_KEY_FILENAME = "ca_key.pem"
+CA_KEY_FILENAME = "ca_key.enc"
 CA_CERT_FILENAME = "ca_cert.pem"
 
 CA_VALIDITY_DAYS = 3650     # 10 años: una CA vive más que sus usuarios
@@ -30,10 +31,16 @@ CA_COMMON_NAME = "PicBox Root CA"
 ORG_NAME = "PicBox"
 CA_KEY_AAD = b"picbox:ca_key:v1"
 
+CA_PASSPHRASE_MIN_LENGTH = 15   # misma longitud mínima que la contraseña de usuario
+
+# Identidad del usuario dentro del certificado (extensión SAN, tipo URI)
+USER_URI_PREFIX = "picbox:user:"
+MAX_SERIAL_BITS = 159           # RFC 5280, 4.1.2.2: máximo 20 octetos (la librería usa 159 bits)
+
 # Inicialización de la CA
-def init_ca(ca_dir: Path) -> str:
+def init_ca(ca_dir: Path, passphrase: str) -> str:
     """Genera la CA autofirmada si no existe. Devuelve el fingerprint SHA-256 en hex.
-    Guarda en el directorio indicado ca_key.pem (clave privada Ed25519) y ca_cert.pem (certificado autofirmado)
+    Guarda en el directorio indicado ca_key.enc (clave privada Ed25519) y ca_cert.pem (certificado autofirmado)
     """
     ca_dir = Path(ca_dir)
     ca_dir.mkdir(parents=True, exist_ok=True)
@@ -42,9 +49,8 @@ def init_ca(ca_dir: Path) -> str:
 
     if key_path.exists() or cert_path.exists():
         raise CryptoError(
-            "La CA ya existe; borra data/pki/ antes de reinicializarla"
+            f"La CA ya existe en {ca_dir}; borra esa carpeta antes de reinicializarla"
         )
-
     passphrase_bytes = _check_ca_passphrase(passphrase)
 
     # Clave de la CA Ed25519 (autofirmada)
@@ -178,6 +184,12 @@ def issue_user_cert(ca_key_path: Path, ca_cert_path: Path,
         ) # el certificado de usuario no es una CA
         .add_extension(key_usage, critical=True)
         .add_extension(
+            x509.SubjectAlternativeName([
+                x509.UniformResourceIdentifier(user_uri(username))
+            ]),
+            critical=False,
+        ) # identidad del usuario: debe coincidir con el CN al verificar
+        .add_extension(
             x509.SubjectKeyIdentifier.from_public_key(user_pub),
             critical=False,
         )
@@ -193,7 +205,8 @@ def issue_user_cert(ca_key_path: Path, ca_cert_path: Path,
 
 # verificación de certificados de usuario
 def verify_user_cert(cert_pem: bytes, ca_cert_pem: bytes,
-                     usage: str) -> x509.Certificate:
+                     usage: str, expected_username: str,
+                     pinned_fingerprint: str) -> x509.Certificate:
     """Verifica un certificado de usuario contra la CA y devuelve el certificado
 
     Comprueba:
@@ -202,26 +215,30 @@ def verify_user_cert(cert_pem: bytes, ca_cert_pem: bytes,
       3. El certificado no es una CA.
       4. Está dentro de su periodo de validez.
       5. El KeyUsage coincide con el uso definido.
+      6. El número de serie es válido (positivo y de <= 159 bits).
+      7. La identidad (CN y SAN) es la del usuario esperado.
 
     Lanza CryptoError.
     """
+
     if usage not in (USAGE_SIGN, USAGE_ENC):
         raise CryptoError(f"usage debe ser '{USAGE_SIGN}' o '{USAGE_ENC}'")
 
-    try:
-        cert = load_cert(cert_pem)
-        ca_cert = load_cert(ca_cert_pem)
-    except CryptoError:
-        raise
-    except Exception as exc:
-        raise CryptoError("Certificado no válido") from exc
+    if not isinstance(expected_username, str) or not expected_username:
+        raise CryptoError("expected_username debe ser str no vacío")
 
+    cert = load_cert(cert_pem)
+    ca_cert = load_cert(ca_cert_pem)
+    
+    _check_pinned_ca(ca_cert, pinned_fingerprint)
     _verify_ca_cert(ca_cert)
 
     try:
         cert.verify_directly_issued_by(ca_cert)
     except (ValueError, TypeError, InvalidSignature) as exc:
         raise CryptoError("Certificado no válido") from exc
+
+    _check_serial(cert) 
 
     try:
         bc = cert.extensions.get_extension_for_class(
@@ -237,10 +254,11 @@ def verify_user_cert(cert_pem: bytes, ca_cert_pem: bytes,
         raise CryptoError("Certificado no válido")
 
     _check_usage(cert, usage)
+    _check_identity(cert, expected_username)
     return cert
 
 # HE MIRADO HASTA AQUI
-#A PARTIR DE AQUÍ SON LOS MÉTODOS AUXILIARES 
+# A PARTIR DE AQUÍ SON LOS MÉTODOS AUXILIARES 
 # ENTRE OTRAS COSAS HAY QUE QUITAR LAS COSAS DE LOG O IMPORTARLO (de momento lo he ido quitando de todos los métodos)
 
 # Helpers públicos
@@ -249,15 +267,20 @@ def load_cert(pem: bytes) -> x509.Certificate:
     """Carga un certificado PEM. Lanza CryptoError si no es válido."""
     try:
         return x509.load_pem_x509_certificate(pem)
-    except Exception as exc:
+    except (ValueError, TypeError) as exc:
         raise CryptoError("PEM de certificado no válido") from exc
+
+
+def user_uri(username: str) -> str:
+    """URI de identidad que va en el SAN: picbox:user:<username>."""
+    return USER_URI_PREFIX + username
 
 
 def fingerprint(cert_pem: bytes) -> str:
     """SHA-256 hex del certificado. Es el valor que se PINNEA."""
     return load_cert(cert_pem).fingerprint(hashes.SHA256()).hex()
 
-
+# Se puede borrar??????? fingerprint_colon
 def fingerprint_colon(cert_pem: bytes) -> str:
     """SHA-256 en formato openssl (AA:BB:CC:...). Para mostrar al usuario."""
     raw = load_cert(cert_pem).fingerprint(hashes.SHA256())
@@ -282,7 +305,7 @@ def extract_rsa_public_key_der(cert: x509.Certificate) -> bytes:
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
-
+# Quizas borrar
 def extract_username(cert: x509.Certificate) -> str:
     """Devuelve el CN del cert (el username del usuario)."""
     attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
@@ -339,7 +362,11 @@ def _load_ca_key(path: Path, passphrase_bytes: bytes) -> ed25519.Ed25519PrivateK
     if not path.exists():
         raise CryptoError(f"No se encuentra la clave de la CA en {path}")
 
-    blob = path.read_bytes()
+    try:
+        blob = path.read_bytes()
+    except OSError as exc:
+        raise CryptoError("No se pudo leer la clave de la CA") from exc
+
     min_len = kdf.SALT_LENGTH + aead.NONCE_LENGTH + aead.TAG_LENGTH
     if len(blob) < min_len:
         raise CryptoError("Fichero de clave de la CA corrupto o inválido")
@@ -356,8 +383,6 @@ def _load_ca_key(path: Path, passphrase_bytes: bytes) -> ed25519.Ed25519PrivateK
         pem = aead.decrypt(kek, encrypted, CA_KEY_AAD)
     except aead.DecryptionError:
         # No distinguimos "passphrase incorrecta" de "fichero corrupto".
-        log.warning("Descifrado de la CA falló: passphrase incorrecta o "
-                    "fichero corrupto")
         raise CryptoError("Passphrase incorrecta o fichero corrupto") from None
 
     # 4. Parsear el PEM PKCS#8 resultante.
@@ -374,21 +399,18 @@ def _load_ca_key(path: Path, passphrase_bytes: bytes) -> ed25519.Ed25519PrivateK
 # Helpers internos: verificación de la CA
 # ─────────────────────────────────────────────────────────────────
 def _verify_ca_cert(ca_cert: x509.Certificate) -> None:
-    """Verifica que el cert pineado es una CA válida y no expirada.
+    """Verifica que el certificado recibido es una CA válida y no expirada.
 
-    Comprueba ca=True, key_cert_sign=True y validez temporal. Sin esta
-    comprobación, un atacante que pineara un cert de usuario como CA
-    podría emitir certs en su nombre.
+    Comprueba ca=True, key_cert_sign=True y validez temporal. El pinning
+    (que sea LA CA de PicBox) se comprueba aparte, comparando su huella.
     """
     try:
         bc = ca_cert.extensions.get_extension_for_class(
             x509.BasicConstraints
         ).value
     except x509.ExtensionNotFound as exc:
-        log.warning("La CA no tiene BasicConstraints")
         raise CryptoError("CA no válida") from exc
     if not bc.ca:
-        log.warning("El cert pinneado no tiene ca=True")
         raise CryptoError("CA no válida")
 
     try:
@@ -396,23 +418,17 @@ def _verify_ca_cert(ca_cert: x509.Certificate) -> None:
             x509.KeyUsage
         ).value
     except x509.ExtensionNotFound as exc:
-        log.warning("La CA no tiene KeyUsage")
         raise CryptoError("CA no válida") from exc
     if not ku.key_cert_sign:
-        log.warning("La CA no tiene key_cert_sign=True")
         raise CryptoError("CA no válida")
 
     now = datetime.now(timezone.utc)
     if not (ca_cert.not_valid_before_utc <= now <= ca_cert.not_valid_after_utc):
-        log.warning(
-            "CA fuera de validez: not_before=%s, not_after=%s",
-            ca_cert.not_valid_before_utc, ca_cert.not_valid_after_utc,
-        )
         raise CryptoError("CA no válida")
 
 
-def _check_usage(cert: x509.Certificate, expected_usage: str) -> None:
-    """Verifica que el KeyUsage coincide con `expected_usage`."""
+"""def _check_usage(cert: x509.Certificate, expected_usage: str) -> None:
+    Verifica que el KeyUsage coincide con `expected_usage`.
     try:
         ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
     except x509.ExtensionNotFound as exc:
@@ -435,7 +451,72 @@ def _check_usage(cert: x509.Certificate, expected_usage: str) -> None:
     if ku.key_cert_sign:
         log.warning("El cert de usuario tiene key_cert_sign=True")
         raise CryptoError("Certificado no válido")
+"""
 
+# En vez de mirar bits sueltos, saca el conjunto de bits activos y exige que sea exactamente el esperado
+def _check_usage(cert: x509.Certificate, expected_usage: str) -> None:
+    """Verifica que el KeyUsage es EXACTAMENTE el del uso esperado.
+
+    sign -> solo digital_signature. enc -> solo key_encipherment.
+    """
+    try:
+        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound as exc:
+        raise CryptoError("Certificado no válido") from exc
+
+    flags = {
+        "digital_signature": ku.digital_signature,
+        "content_commitment": ku.content_commitment,
+        "key_encipherment": ku.key_encipherment,
+        "data_encipherment": ku.data_encipherment,
+        "key_agreement": ku.key_agreement,
+        "key_cert_sign": ku.key_cert_sign,
+        "crl_sign": ku.crl_sign,
+    }
+    wanted = "digital_signature" if expected_usage == USAGE_SIGN else "key_encipherment"
+    activos = {name for name, on in flags.items() if on}
+    if activos != {wanted}:
+        raise CryptoError("Certificado no válido")
+
+
+def _check_serial(cert: x509.Certificate) -> None:
+    """Condición 2 (ID del certificado): serie positiva y de <= 159 bits."""
+    serial = cert.serial_number
+    if serial <= 0 or serial.bit_length() > MAX_SERIAL_BITS:
+        raise CryptoError("Certificado no válido")
+
+def _check_pinned_ca(ca_cert: x509.Certificate, pinned_fingerprint: str) -> None:
+    """Condición 6 (cadena de certificado): la CA recibida es la CA de PicBox.
+
+    Compara la huella SHA-256 del certificado de la CA con la huella fijada.
+    """
+    if not isinstance(pinned_fingerprint, str) or not pinned_fingerprint:
+        raise CryptoError("pinned_fingerprint debe ser str no vacío")
+    actual = ca_cert.fingerprint(hashes.SHA256()).hex()
+    if not hmac.compare_digest(actual, pinned_fingerprint.lower()):
+        raise CryptoError("CA no reconocida")
+
+
+def _check_identity(cert: x509.Certificate, expected_username: str) -> None:
+    """Condición 5 (CN = SAN = usuario esperado).
+
+    - CN: exactamente un atributo COMMON_NAME igual al usuario esperado.
+    - SAN: exactamente una URI y es picbox:user:<usuario esperado>.
+    """
+    cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if len(cns) != 1 or cns[0].value != expected_username:
+        raise CryptoError("Certificado no válido")
+
+    try:
+        san = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+    except x509.ExtensionNotFound as exc:
+        raise CryptoError("Certificado no válido") from exc
+
+    uris = san.get_values_for_type(x509.UniformResourceIdentifier)
+    if len(san) != 1 or uris != [user_uri(expected_username)]:
+        raise CryptoError("Certificado no válido")
 
 # ─────────────────────────────────────────────────────────────────
 # Helpers internos: escritura con permisos restrictivos
@@ -459,10 +540,8 @@ def _write_private_file(path: Path, data: bytes) -> None:
 
 def _write_private_file_posix(path: Path, data: bytes) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb") as f:   # cierra el descriptor al salir
+        f.write(data)
 
 
 def _write_private_file_windows(path: Path, data: bytes) -> None:
@@ -488,3 +567,29 @@ def _write_private_file_windows(path: Path, data: bytes) -> None:
         raise CryptoError(
             "No se pudieron restringir los permisos del fichero de la CA"
         ) from exc
+
+
+"""
+6. Cadena / raíz de confianza -> _check_pinned_ca
+    La huella SHA-256 de la CA recibida debe ser la fijada de antemano
+    (pinning). Sin esto, quien controle la base de datos podría sustituir la
+    CA por la suya y todos sus certificados falsos pasarían el resto de
+    comprobaciones. 
+1. Firma de la CA -> verify_directly_issued_by (librería: emisor + firma).
+    No comprueba nada más, de ahí las demás comprobaciones.
+7. La CA es una CA -> _verify_ca_cert (ca=True, key_cert_sign, vigente).
+2. ID del certificado -> _check_serial
+    Serie positiva y de <= 159 bits (RFC 5280, 4.1.2.2). El builder ya lo
+    exige al emitir, pero un certificado leído de la BD no ha pasado por él.
+    Es también la clave para la revocación.
+7. No es una CA -> BasicConstraints ca=False (un usuario no emite certs).
+3. Validez -> not_valid_before_utc <= ahora <= not_valid_after_utc.
+7. Usos de la clave -> _check_usage
+    KeyUsage EXACTAMENTE el del uso (sign: solo digital_signature; enc: solo
+    key_encipherment). Una clave no puede reutilizarse para otro fin.
+5. Identidad CN = SAN = usuario esperado -> _check_identity
+    Verificar la firma no verifica quién es el titular: sin esto, un usuario podría presentar su certificado válido
+    como si fuera de otro. Un único CN y un único SAN (URI picbox:user:<nombre>)
+    deben coincidir con el usuario que pedimos.
+4. Revocación:
+"""

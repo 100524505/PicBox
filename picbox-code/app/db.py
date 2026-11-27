@@ -84,7 +84,7 @@ def create_user(user_id: str, username: str, salt_auth: bytes, auth_hash: bytes,
                     "INSERT INTO users (id, username, salt_auth, auth_hash, "
                     "salt_kek, sign_public_key, sign_private_key_enc, " \
                     "enc_public_key, enc_private_key_enc) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (user_id, username, salt_auth, auth_hash, salt_kek,
                      sign_public_key, sign_private_key_enc, 
                      enc_public_key, enc_private_key_enc),

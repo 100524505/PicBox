@@ -1,9 +1,3 @@
-4 funciones obligatorias en PicBox (auth → login; cifrado → AES-256-GCM; HMAC → manifiesto; firma → manifiesto con ECDSA).
+Al borrar un usuario se borran sus colecciones, así que no es necesario revocar el certificado del usuario, se eliminarán sus colecciones
+PERO Y SI RECIBE MAS EXPORTACIONES?
 
-Tabla de decisiones criptográficas (algoritmo, modo, parámetros, justificación de una línea).
-
-Jerarquía de claves (contraseña → KEK → master_key → DEK por colección).
-
-Jerarquía PKI (root pinneada → intermediate → certs de usuario).
-
-Los 3 ataques que vas a demostrar: swap de ciphertexts (AAD), manifiesto alterado (HMAC+firma), fuerza bruta offline (Argon2id).

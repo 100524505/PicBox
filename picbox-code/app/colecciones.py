@@ -3,49 +3,25 @@ El manifiesto es un diccionario con la información de una colección de imágen
 Se crea y firma el manifiesto cuando se va a exportar una imagen de manera que el receptor pueda comprobar la autenticidad
 (si se firmase cada imagen indiv, repetirlas o borrar una no sería detectable)
 Si cambia la colección, el manifiesto firmado sigue siendo válido para las imágenes exportadas previamente, pero no para la colección actual.
-
-firma Ed25519
-    │ cubre
-    ▼
-manifest (JSON canónico)
-    │ contiene
-    ▼
-sha256_ciphertext de cada imagen
-    │ coincide con
-    ▼
-fichero .enc en disco
-    │ descifra a
-    ▼
-imagen original (verificada por el tag AEAD)
-
-Cada imagen:
-- se cifra con su propia clave aleatoria (AES-256-GCM, nonce aleatorio);
-- esa clave se guarda envuelta con la KEK del usuario (wrapped_file_key);
-- el archivo cifrado vive en disco (STORAGE_DIR); la BD solo guarda metadatos.
-
-Al exportar:
-- manifest.json (manifiesto: JSON canónico con exactamente los bytes que se firman)
-- manifest.sig (firma Ed25519 del manifiesto)
-- images/nombre-de-imagen.enc (imagen cifrada)
- 
 """
 import base64
 import hashlib
 import json
-import logging
 import time
 import uuid
 import zipfile
 from pathlib import Path
 
-from crypto import aead, firmas, kdf
+from crypto import aead, firmas, kdf, pki
 from app import db, keys
+from config import CA_CERT_PATH, CA_CRL_PATH, PICBOX_CA_FINGERPRINT
 from app.exceptions import (
     CollectionNotFoundError,
     ImageNotFoundError,
     ManifestError,
     WeakPasswordError,
 )
+from crypto.exceptions import CryptoError
 
 # Constantes
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -76,10 +52,8 @@ def _unb64(text: str) -> bytes:
 
 
 def _canonical_json(obj: dict) -> bytes:
-    """Serialización uniforme: ordena las claves alfabéticamente y elimina los espacios innecesarios.
-    Evita que dos exportaciones del mismo manifiesto generen bytes distintos y por tanto firmas distintas.
-    Actualmente no necesario, pero si en el futuro se necesitase reproducibilidad exacta del manifiesto es importante 
-    asegurar que el orden no dependerá de la inserción de las claves en el diccionario
+    """Serialización uniforme: ordena las claves alfabéticamente y elimina los espacios innecesarios
+    Evita que dos exportaciones del mismo manifiesto generen bytes distintos y por tanto firmas distintas
     """
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -101,7 +75,7 @@ def _check_uuid(value: str) -> None:
     except (ValueError, AttributeError, TypeError):
         valid = False
     if not valid:
-        raise ManifestError("Identificador no válido en el manifiesto")
+        raise ManifestError("El paquete no es válido")
 
 def _check_export_password(password: str) -> bytes:
     """Valida la contraseña de exportación y la devuelve en bytes."""
@@ -110,6 +84,20 @@ def _check_export_password(password: str) -> bytes:
             f"La contraseña de exportación debe tener al menos {EXPORT_PASSWORD_MIN_LENGTH} caracteres"
         )
     return password.encode("utf-8")
+
+def _verify_sender_cert(sign_cert_pem: bytes, expected_username: str) -> bytes:
+    """ verifica el certificado del remitente contra la CA pinneada y devuelve su clave pública para verificar el manifiesto
+    """
+    try:
+        ca_pem = CA_CERT_PATH.read_bytes()
+        crl_pem = CA_CRL_PATH.read_bytes()
+        cert = pki.verify_user_cert(
+            sign_cert_pem, ca_pem, crl_pem,
+            pki.USAGE_SIGN, expected_username, PICBOX_CA_FINGERPRINT,
+        )
+        return pki.extract_ed25519_public_key(cert)
+    except (CryptoError, OSError):
+        raise ManifestError("Paquete de exportación no válido") from None
 
 # sistema de ficheros
 def _file_path(stored_path: str) -> Path:
@@ -366,7 +354,7 @@ def verify_manifest(public_key: bytes, manifest_bytes: bytes,
                     signature: bytes, context: str) -> None:
     """ Verifica la firma y lanza ManifestError si no es válida """
     if not firmas.verify(public_key, manifest_bytes, signature, context):
-        raise ManifestError("La firma del manifiesto no es válida")
+        raise ManifestError("El paquete no es válido")
 
 
 def _parse_manifest(manifest_bytes: bytes) -> dict:
@@ -432,7 +420,7 @@ def export_collection(session, collection_id: str, export_path, password: str, i
                 # Si un .enc cambió entre build_manifest y ahora, abortamos:
                 # el manifiesto firmado ya no refleja el estado real.
                 if hashlib.sha256(ciphertext).hexdigest() != entry["sha256"]:
-                    raise ManifestError("Una imagen cambió durante la exportación")
+                    raise ManifestError("El paquete no es válido")
                 package.writestr(f"images/{entry['id']}.enc", ciphertext)
     except Exception:
         export_path.unlink(missing_ok=True)
@@ -458,20 +446,20 @@ def import_collection(session, package_path, password: str,
             # clave pública en el paquete: la verificación siempre pasaría.
             sender = db.get_user(manifest["sender_username"])
             if sender is None or sender["id"] != manifest["sender_id"]:
-                raise ManifestError("Remitente desconocido")
-
+                raise ManifestError("Paquete de exportación no válido")
+            sign_pub = _verify_sender_cert(
+                bytes(sender["sign_cert"]), manifest["sender_username"]
+            )
             verify_manifest(
-                sender["sign_public_key"],
+                sign_pub,
                 manifest_bytes, signature,
                 _manifest_context(manifest["sender_id"], manifest["export_id"]),
             )
-
             collection_id = _import_images(
                 session, package, manifest, password_bytes, new_name
             )
     except (zipfile.BadZipFile, KeyError) as exc:
         raise ManifestError("Paquete de exportación no válido") from exc
-
     return collection_id
 
 
@@ -492,11 +480,11 @@ def _import_images(session, package, manifest: dict, password_bytes: bytes,
             info = package.getinfo(f"images/{image_id}.enc")
             max_ciphertext = MAX_IMAGE_BYTES + aead.NONCE_LENGTH + aead.TAG_LENGTH
             if info.file_size != entry["size"] or entry["size"] > max_ciphertext:
-                raise ManifestError("Tamaño de imagen no válido")
+                raise ManifestError("El paquete no es válido")
 
             ciphertext = package.read(info)
             if hashlib.sha256(ciphertext).hexdigest() != entry["sha256"]:
-                raise ManifestError("La imagen no coincide con el manifiesto")
+                raise ManifestError("El paquete no es válido")
 
             # unwrap de la file_key con la export_key (AAD del export_id)
             file_key = keys.unwrap_key(

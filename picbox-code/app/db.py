@@ -16,8 +16,6 @@ from app.exceptions import CollectionExistsError, UserExistsError
 
 # Siempre está en la raiz del proyecto, da igual donde se ejecute
 DB_PATH = Path(__file__).resolve().parent.parent / "picbox.db"
-REVOCATION_REASONS = ("clave_comprometida", "sustituido", "cese", "sin_especificar")
-
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -57,12 +55,6 @@ CREATE TABLE IF NOT EXISTS images (
     created_at          REAL NOT NULL,
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (collection_id) REFERENCES colecciones(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS cert_revocados (
-    serial_hex  TEXT PRIMARY KEY, -- número de serie del certificado, en hexadecimal
-    revoked_at  REAL NOT NULL,    -- time.time()
-    reason      TEXT NOT NULL
 );
 
 """
@@ -247,36 +239,3 @@ def delete_image(image_id: str, owner_id: str, db_path: Path = DB_PATH) -> str |
                 (image_id, owner_id),
             )
             return row["stored_path"]
-
-#CRUD certificados revocados
-def _serial_to_text(serial: int) -> str:
-    """Serie del certificado (hasta 159 bits) -> texto hexadecimal.
-
-    SQLite solo tiene enteros de 64 bits, así que la serie se guarda como texto.
-    Guardar y consultar pasan por aquí, para que el formato sea siempre el mismo.
-    """
-    if not isinstance(serial, int) or serial <= 0:
-        raise ValueError("La serie debe ser un entero positivo")
-    return format(serial, "x")
-
-def revoke_cert(serial: int, revoked_at: float, reason: str = "sin_especificar",
-                db_path: Path = DB_PATH) -> None:
-    """Marca un certificado como revocado. Si ya lo estaba, no hace nada."""
-    if reason not in REVOCATION_REASONS:
-        raise ValueError("Motivo de revocación no válido")
-    with closing(get_connection(db_path)) as connection:
-        with connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO revoked_certs (serial_hex, revoked_at, reason) "
-                "VALUES (?, ?, ?)",
-                (_serial_to_text(serial), revoked_at, reason),
-            )
-
-def is_revoked(serial: int, db_path: Path = DB_PATH) -> bool:
-    """True si la serie está en la lista de revocados."""
-    with closing(get_connection(db_path)) as connection:
-        row = connection.execute(
-            "SELECT 1 FROM revoked_certs WHERE serial_hex = ?",
-            (_serial_to_text(serial),),
-        ).fetchone()
-        return row is not None

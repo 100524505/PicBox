@@ -1,5 +1,6 @@
 # PKI de PicBox: CA autofirmada Ed25519, certificados X.509 de usuario, CRL
 
+#imports
 import os
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.x509.oid import NameOID
  
+from . import asimetrico
 from .exceptions import CryptoError
 
 # Constantes
@@ -23,7 +25,7 @@ ORG_NAME = "PicBox"
 
 CA_VALIDITY_DAYS = 3650 # CA vive más que sus usuarios
 USER_VALIDITY_DAYS = 365 
-CRL_VALIDITY_DAYS = 365
+CRL_VALIDITY_DAYS = 30
 
 CLOCK_SKEW = timedelta(minutes=5)   # margen de reloj (tolera ligero desfase)
 
@@ -107,8 +109,11 @@ def _write_private_file(path, data):
     # pero sin esto el archivo no estaría protegido
     try:
         subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
-            check=True, capture_output=True)
+            ["icacls", str(path), "/inheritance:r", #desactiva permisos heredados
+            "/grant:r", f"{principal}:F", # concede control total a system, admin y el usuario
+            "/grant:r", "*S-1-5-18:F",
+            "/grant:r", "*S-1-5-32-544:F"],
+            check=True, capture_output=True, text=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         path.unlink(missing_ok=True)
         raise CryptoError("No se pudieron restringir los permisos de la CA") from exc
@@ -119,8 +124,11 @@ def _atomic_write(path, data):
     """
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path) # este comando es atómico
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)  # os.replace es atómico
+    finally:
+        tmp.unlink(missing_ok=True) # eliminar la copia temporal
 
 #CERTIFICADOS
 def load_cert(pem):
@@ -163,16 +171,16 @@ def _build_crl(ca_key, ca_cert, entradas_revocadas, number):
             x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False) # RFC 5280: SHOULD
     )
     for rc in entradas_revocadas: # añade a la CRL todas las nuevas entraads revocadas
-        builder = builder.entradas_revocadas(rc)
+        builder = builder.add_revoked_certificate(rc)
     return builder.sign(ca_key, None).public_bytes(serialization.Encoding.PEM)
 
 def _verify_crl(crl, ca_cert, now=None):
     """comprueba emisor, vigencia (a no ser que now=None, donde se chequea solo no revocado) y firma de la CRL; opcionalmente, su vigencia.
     """
     _require(crl.issuer == ca_cert.subject
-             and crl.is_signature_valid(ca_cert.public_key()), "CRL no válida")
+             and crl.is_signature_valid(ca_cert.public_key()), "Certificado no válido")
     if now is not None:
-        _require(crl.last_update_utc <= now <= crl.next_update_utc, "CRL caducada")
+        _require(crl.last_update_utc <= now <= crl.next_update_utc, "Certificado no válido")
 
 # inicialización de la CA
 def init_ca(ca_dir, passphrase):
@@ -215,15 +223,21 @@ def issue_user_cert(ca_key_path, ca_cert_path, username, public_key_raw,
     _require(isinstance(username, str) and username,
              "username debe ser str no vacío")
     key_usage = _usage_for(usage) # crea el certificado con su función correspondiente y valida que sea uno de los dos esperados
+    
+    try:
+        ca_cert_bytes = Path(ca_cert_path).read_bytes()
+    except (OSError, TypeError) as exc:
+        raise CryptoError("No se pudo leer el certificado de la CA") from exc
+    ca_cert = load_cert(ca_cert_bytes)
+
     ca_key = _load_ca_key(ca_key_path, passphrase)
-    ca_cert = load_cert(Path(ca_cert_path).read_bytes())
 
     try:
         if usage == USAGE_SIGN:
             public_key = ed25519.Ed25519PublicKey.from_public_bytes(public_key_raw)
         else:
             public_key = serialization.load_der_public_key(public_key_raw)
-            _require(isinstance(public_key, rsa.RSAPublicKey),
+            _require(isinstance(public_key, rsa.RSAPublicKey) and public_key.key_size >= asimetrico.RSA_KEY_BITS,
                      "La clave de cifrado no es válida") # debe ser RSA
     except UnsupportedAlgorithm as exc:
         raise CryptoError("Algoritmo no soportado por la librería") from exc
@@ -255,13 +269,18 @@ def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number,
     _require(isinstance(serial_number, int) and serial_number > 0,
              "número de serie del certificado no válido")
     ca_key = _load_ca_key(ca_key_path, passphrase)
-    ca_cert = load_cert(Path(ca_cert_path).read_bytes())
+    try:
+        ca_cert_bytes = Path(ca_cert_path).read_bytes()
+    except (OSError, TypeError) as exc:
+        raise CryptoError("No se pudo leer el certificado de la CA") from exc
+    ca_cert = load_cert(ca_cert_bytes)
 
     try:
-        crl = load_crl(Path(crl_path).read_bytes())
-    except OSError as exc:
+        crl_bytes = Path(crl_path).read_bytes()
+    except (OSError, TypeError) as exc:
         raise CryptoError("No se pudo leer la CRL") from exc
-    _verify_crl(crl, ca_cert)   # no se checkea vigencia (la vamos a regenerar)
+    crl = load_crl(crl_bytes)
+    _verify_crl(crl, ca_cert)  # no se checkea vigencia (la vamos a regenerar)
 
     if crl.get_revoked_certificate_by_serial_number(serial_number) is not None:
         return
@@ -272,8 +291,24 @@ def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number,
     if reason is not None:
         entry = entry.add_extension(x509.CRLReason(reason), critical=False)
 
-    number = crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number + 1
-    # Las entradas existentes se reutilizan tal cual 
+    try:
+        crl_number = crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+    except x509.ExtensionNotFound as exc:
+        raise CryptoError("La CRL no contiene la extensión CRLNumber") from exc
+
+    _require(
+        ca_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ) == ca_cert.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ),
+        "La clave privada de la CA no corresponde con el certificado de la CA",
+    )
+
+    number = crl_number + 1
+    # Las entradas existentes se reutilizan tal cual
     _atomic_write(crl_path, _build_crl(ca_key, ca_cert, [*crl, entry.build()], number))
 
 
@@ -301,8 +336,8 @@ def verify_user_cert(cert_pem, ca_cert_pem, crl_pem, usage,
 
     # comprorbar que es la CA de PicBox y que está vigente
     _require(ca_cert.fingerprint(hashes.SHA256()).hex() == pinned_fingerprint.lower(),
-             "CA no reconocida")
-    _require(_in_validity(ca_cert, now), "CA caducada")
+             "Certificado no válido")
+    _require(_in_validity(ca_cert, now), "Certificado no válido")
 
     # comprobar CRL firmada por la misma CA y vigente.
     _verify_crl(crl, ca_cert, now)

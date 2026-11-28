@@ -5,6 +5,7 @@ import time
 import uuid
 import re
 import string
+import logging
 from dataclasses import dataclass, field
 
 from app import db, keys
@@ -15,6 +16,7 @@ from crypto import aead, asimetrico, firmas, kdf, pki
 from config import PICBOX_CA_PASSPHRASE, CA_KEY_PATH, CA_CERT_PATH
 
 
+log = logging.getLogger(__name__)
 PASSWORD_MIN_LENGTH = 15 # Recomendado NIST
 PASSWORD_MAX_LENGTH = 64 # Recomendado NIST
 SEQUENCE_LENGTH = 4 # números seguidos que se consideran secuencia (a evitar en las contraseñas)
@@ -122,7 +124,6 @@ def _get_ca_passphrase() -> str:
 
 def register(username: str, password: str, db_path: Path = db.DB_PATH) -> None:
     """Registra un usuario nuevo"""
-
     username = _check_username(username) # validar nombre
     _check_password(password, username) # validar contraseña
     password_bytes = password.encode("utf-8")
@@ -171,11 +172,12 @@ def register(username: str, password: str, db_path: Path = db.DB_PATH) -> None:
         enc_private_key_enc=enc_private_enc,
         db_path=db_path
     )
+    log.info("Usuario registrado: %s", username)
 
 def login(username: str, password: str, db_path: Path = db.DB_PATH):
-    """Autentica a un usuario y devuelve su Session."""
+    """Autentica a un usuario y devuelve su sesión."""
 
-    # 1. Entradas mal formadas
+    # valida forma esperada de nombre de usuario y contraseña
     try:
         username = _check_username(username)
     except InvalidUsernameError:
@@ -184,24 +186,23 @@ def login(username: str, password: str, db_path: Path = db.DB_PATH):
         raise AuthError(AUTH_ERROR_MESSAGE)
     password_bytes = password.encode("utf-8")
 
-    # 2. Usuario inexistente
+    # comprueba que el usuario exista 
     user = db.get_user(username, db_path)
     if user is None:
-        kdf.derive_key(password_bytes, kdf.gen_salt())  # gasta el mismo tiempo --> timing attack
+        kdf.derive_key(password_bytes, kdf.gen_salt())  # aunque el usuario no exista consume artificialmente los mismos recursos para evitar 
+                                                        # el timing attack (detectar si un usuario existe en la db por el tiempo de respuesta)
         raise AuthError(AUTH_ERROR_MESSAGE)
 
-    # 3. Cuenta bloqueada: se comprueba antes de mirar la contraseña
+    # comprobar si la cuenta de usuario está bloqueada
     if user["locked_until"] > time.time():
         raise AccountLockedError(
             "Cuenta bloqueada temporalmente por demasiados intentos")
 
-    # 4. Comprobar la contraseña
+    # comprobar la contraseña
     if not kdf.verify_key(password_bytes, user["salt_auth"], user["auth_hash"]):
         db.record_failed_attempt(user["id"], MAX_FAILED_ATTEMPTS,
                                  time.time() + LOCK_SECONDS, db_path)
         raise AuthError(AUTH_ERROR_MESSAGE)
-
-    # 5. Contraseña correcta: derivar KEK y abrir las dos claves privadas
     kek = keys.derive_kek(password_bytes, user["salt_kek"])
     try:
         sign_private_key = keys.unwrap_key(
@@ -211,8 +212,9 @@ def login(username: str, password: str, db_path: Path = db.DB_PATH):
     except aead.DecryptionError:
         raise AuthError(AUTH_ERROR_MESSAGE) from None  # datos manipulados
 
-    # 6. Login completo: poner a cero los intentos y crear la sesión
+    # tras completar el login vuelve a poner a cero los intentos y crear la sesión
     db.reset_failed_attempts(user["id"], db_path)
+    log.info("Login correcto: %s", username)
     return Session(
     user_id=user["id"],
     username=user["username"],
@@ -223,7 +225,7 @@ def login(username: str, password: str, db_path: Path = db.DB_PATH):
     kek=kek,
     sign_private_key=sign_private_key,
     enc_private_key=enc_private_key,
-)
+    )
 
 def obtener_claves_publicas(username: str, db_path: Path = db.DB_PATH) -> PublicKeys:
     """Devuelve las claves públicas de un usuario

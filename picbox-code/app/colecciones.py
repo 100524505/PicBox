@@ -10,6 +10,7 @@ import json
 import time
 import uuid
 import zipfile
+import logging
 from pathlib import Path
 
 from crypto import aead, firmas, kdf, pki
@@ -37,6 +38,8 @@ MANIFEST_VERSION = 1
 SUPPORTED_MANIFEST_VERSIONS = {1} # en caso de añadir más versiones, las antiguas siguen siendo soportadas
 MANIFEST_NAME = "manifest.json"
 SIGNATURE_NAME = "manifest.sig"
+
+log = logging.getLogger(__name__)
 
 # métodos internos (privados)
 def _b64(data: bytes) -> str:
@@ -213,6 +216,7 @@ def add_image(session, collection_id: str, filename: str,
     except Exception:
         _remove_file(stored_path)
         raise
+    log.info("Imagen añadida: id=%s, nombre=%s, tamaño=%d B", image_id, filename, len(image_bytes))
     return image_id
 
 
@@ -425,6 +429,8 @@ def export_collection(session, collection_id: str, export_path, password: str, i
     except Exception:
         export_path.unlink(missing_ok=True)
         raise
+    log.info("Colección exportada: id=%s, imágenes=%d, firma=Ed25519",
+             collection_id, len(manifest["images"]))
     return export_path
 
 
@@ -442,8 +448,7 @@ def import_collection(session, package_path, password: str,
             manifest = _parse_manifest(manifest_bytes)
 
             # Clave pública del remitente DESDE LA BD, nunca del paquete.
-            # Sin esto, un atacante firmaría con su clave y pondría su
-            # clave pública en el paquete: la verificación siempre pasaría.
+            # Sin esto, un atacante firmaría con su clave, pondría su Kpub en el paquete y la verificación siempre pasaría.
             sender = db.get_user(manifest["sender_username"])
             if sender is None or sender["id"] != manifest["sender_id"]:
                 raise ManifestError("Paquete de exportación no válido")
@@ -460,6 +465,7 @@ def import_collection(session, package_path, password: str,
             )
     except (zipfile.BadZipFile, KeyError) as exc:
         raise ManifestError("Paquete de exportación no válido") from exc
+    log.info("Colección importada: id=%s, verificada con Ed25519 + CA", collection_id)
     return collection_id
 
 

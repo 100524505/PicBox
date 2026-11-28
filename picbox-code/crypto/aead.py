@@ -1,5 +1,6 @@
 import os
-
+import logging
+log = logging.getLogger(__name__)
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -32,8 +33,10 @@ def encrypt(key: bytes, data: bytes, associated_data: bytes) -> bytes:
 
     nonce = os.urandom(NONCE_LENGTH) #nonce generado en la función para garantizar que no se reutilice
 
-    cipherytag = aesgcm.encrypt(nonce, data, associated_data) # ciphertext + tag (16 B)
-    return nonce + cipherytag
+    ciphertext = nonce + aesgcm.encrypt(nonce, data, associated_data) # nonce + ciphertext + tag (16 B)
+    log.info("AES-256-GCM cifró: clave=%d bytes, nonce=%d bytes, ct=%d bytes, aad=%d bytes",
+             len(key), NONCE_LENGTH, len(ciphertext), len(associated_data))
+    return ciphertext
 
 
 def decrypt(key: bytes, data: bytes, associated_data: bytes) -> bytes:
@@ -50,8 +53,8 @@ def decrypt(key: bytes, data: bytes, associated_data: bytes) -> bytes:
     nonce, cipherytag = data[:NONCE_LENGTH], data[NONCE_LENGTH:]
     aesgcm = AESGCM(key)
     try:
-        return aesgcm.decrypt(nonce, cipherytag, associated_data)
+        plain_text = aesgcm.decrypt(nonce, cipherytag, associated_data)
+        log.info("AES-256-GCM descifró correctamente: %d B", len(data))
+        return plain_text
     except InvalidTag:
         raise DecryptionError("Verificación fallida") from None
-
-#comentario de prueba

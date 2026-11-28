@@ -9,13 +9,14 @@ y pasarlo sin conversiones a wrap_key/unwrap_key
 Usar PKCS8 pq es el estándar moderno e independiente del algoritmo 
 (sirve para RSA, Ed25519, ECDSA, etc.)
 """
-
+import logging
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from .exceptions import CryptoError
 
+log = logging.getLogger(__name__)
 RSA_KEY_BITS = 2048
 RSA_PUBLIC_EXPONENT = 65537  # valor recomendado 
 
@@ -80,21 +81,24 @@ def cifrar_clave(public_key_bytes: bytes, clave: bytes) -> bytes:
         raise CryptoError("La clave a cifrar debe ser bytes no vacíos")
     public_key = _cargar_publica(public_key_bytes)
     try:
-        return public_key.encrypt(clave, _oaep())
+        result = public_key.encrypt(clave, _oaep())
+        log.info("RSA-OAEP cifró clave: RSA-%d bits, plaintext=%d B, ct=%d B",
+             public_key.key_size, len(clave), len(result))
+        return result
     except ValueError as exc:
-        raise CryptoError("No se pudo cifrar la clave (¿demasiado grande?)") from exc
+        raise CryptoError("No se pudo cifrar la clave") from exc
 
 
 # destinatario recupera la clave de exportación con su privada
 def descifrar_clave(private_key_bytes: bytes, blob: bytes) -> bytes:
-    """Descifra una clave cifrada con cifrar_clave. Lanza CryptoError si algo falla.
-
-    Clave equivocada y datos manipulados dan el mismo error.
+    """Descifra una clave cifrada con cifrar_clave. Lanza CryptoError si algo falla (mismo error para clave equivocada y datos manipulados).
     """
     if not isinstance(blob, bytes) or not blob:
         raise CryptoError("El dato cifrado debe ser bytes no vacíos")
     private_key = _cargar_privada(private_key_bytes)
     try:
-        return private_key.decrypt(blob, _oaep())
+        result = private_key.decrypt(blob, _oaep())
+        log.info("RSA-OAEP descifró clave correctamente: ct=%d B", len(blob))
+        return result
     except ValueError:
-        raise CryptoError("Descifrado fallido") from None
+        raise CryptoError("Error al descifrar") from None

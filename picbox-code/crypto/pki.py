@@ -2,6 +2,7 @@
 
 #imports
 import os
+import logging
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,8 @@ _KEY_USAGE_OFF = dict.fromkeys(
     ["digital_signature", "content_commitment", "key_encipherment",
      "data_encipherment", "key_agreement", "key_cert_sign", "crl_sign",
      "encipher_only", "decipher_only"], False) # plantilla con todos los uses = 0
+
+log = logging.getLogger(__name__)
 
 
 # helpers
@@ -213,7 +216,13 @@ def init_ca(ca_dir, passphrase):
         serialization.BestAvailableEncryption(password)))
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     (ca_dir / CRL_FILENAME).write_bytes(_build_crl(key, cert, [], number=1))
-    return cert.fingerprint(hashes.SHA256()).hex() 
+    try: 
+        fp = cert.fingerprint(hashes.SHA256()).hex() 
+        log.info("CA creada: Ed25519, validez=%d días, fingerprint=%s",
+             CA_VALIDITY_DAYS, fp)
+        return fp
+    except:
+        raise CryptoError("Error en la inicialización de la CA.")
 
 # emisión de certificados de usuario
 def issue_user_cert(ca_key_path, ca_cert_path, username, public_key_raw,
@@ -257,12 +266,15 @@ def issue_user_cert(ca_key_path, ca_cert_path, username, public_key_raw,
         .add_extension(key_usage, critical=True)
         .sign(ca_key, None)
     )
+    log.info("Certificado emitido: subject=%s, usage=%s, algoritmo=%s, validez=%d días",
+             username, usage,
+             "Ed25519" if usage == USAGE_SIGN else "RSA",
+             days)
     return cert.public_bytes(serialization.Encoding.PEM)
 
 
 # revocación de certificados
-def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number,
-                passphrase, reason=None):
+def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number, passphrase, reason=None):
     """Añade una entrada a la CRL y la firma de nuevo o lanza CryptoError.
     Si el certificado ya estaba en la lista como revocado, no hace nada
     """
@@ -310,6 +322,7 @@ def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number,
     number = crl_number + 1
     # Las entradas existentes se reutilizan tal cual
     _atomic_write(crl_path, _build_crl(ca_key, ca_cert, [*crl, entry.build()], number))
+    log.info("Certificado revocado: serial=%d, motivo=%s", serial_number, reason)
 
 
 def is_revoked(crl_pem, serial_number):
@@ -360,6 +373,8 @@ def verify_user_cert(cert_pem, ca_cert_pem, crl_pem, usage,
     # comprobar revocación
     _require(crl.get_revoked_certificate_by_serial_number(cert.serial_number) is None,
              "Certificado revocado")
+    log.info("Certificado verificado correctamente: subject=%s, usage=%s",
+             expected_username, usage)
     return cert
 
 

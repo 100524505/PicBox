@@ -1,4 +1,6 @@
 import os
+import logging
+log = logging.getLogger(__name__)
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
@@ -25,10 +27,13 @@ def _build(salt: bytes) -> Argon2id:
 
 def derive_key(password: bytes, salt: bytes) -> bytes:
     _check(password, salt)
-    return _build(salt).derive(password)
+    key = _build(salt).derive(password)
+    log.info("Argon2id derivó clave: %d B, memory=%d KiB, iter=%d, lanes=%d",
+             len(key), ARGON2_MEMORY_COST, ARGON2_ITERATIONS, ARGON2_LANES)
+    return key
 
 def verify_key(password: bytes, salt: bytes, expected: bytes) -> bool:
-    """Comprueba una contraseña contra un valor derivado guardado."""
+    """Comprueba una contraseña contra un valor guardado"""
     _check(password, salt)
     try:
         _build(salt).verify(password, expected)  # comparación en tiempo constante

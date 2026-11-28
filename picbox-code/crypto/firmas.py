@@ -4,21 +4,20 @@ Librería:
     Ed25519 is an elliptic curve signing algorithm using EdDSA and Curve25519. If you do not have legacy 
     interoperability concerns then you should strongly consider using this signature algorithm.
 """
+import logging
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from .exceptions import CryptoError
 
+
+log = logging.getLogger(__name__)
 PRIVATE_KEY_LEN = 32
 PUBLIC_KEY_LEN = 32 
 SIGNATURE_LEN = 64
 SIGN_DOMAIN = b"picbox:sig:v1:" # si se firmase otra cosa con la misma clave, la firma no sería válida o intercambiable
 
 def generar_claves() -> tuple[Ed25519PrivateKey, Ed25519PublicKey]:
-    """
-    Genera un par de claves (privada y pública) para el algoritmo Ed25519.
-    
-    Returns:
-        tuple: clave privada y clave pública.
+    """ Devuelve un par de claves (privada y pública) para el algoritmo Ed25519
     """
     private_key = Ed25519PrivateKey.generate()
     private_key_bytes = private_key.private_bytes_raw()
@@ -35,10 +34,7 @@ def _payload(data, context):
     return SIGN_DOMAIN + context.encode("utf-8") + b"\x00" + data
 
 def firmar_mensaje(private_key_bytes: bytes, mensaje: bytes, context: str) -> bytes:
-    """
-    Firma un mensaje utilizando la clave privada.    
-    Returns:
-        bytes: La firma del mensaje.
+    """ Firma un mensaje utilizando la clave privada y devuelve la firma en bytes de dicho mensaje
     """
     try:
         private_key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
@@ -46,12 +42,11 @@ def firmar_mensaje(private_key_bytes: bytes, mensaje: bytes, context: str) -> by
         raise CryptoError("Clave privada de firma no válida") from exc
     
     firma = private_key.sign(_payload(mensaje, context))
+    log.info("Ed25519 firmó: firma=%d B, contexto=%s", len(firma), context)
     return firma
     
 def verify(public_key_bytes: bytes, mensaje: bytes, firma: bytes, context: str) -> bool:
-    """
-    Verifica la firma de un mensaje utilizando la clave pública.    
-    Returns: True si la firma es válida, False en caso contrario.
+    """ Verifica la firma de un mensaje con la clave pública y devuelve True si la firma es válida, False en caso contrario.
     """
     try:
         public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
@@ -60,6 +55,7 @@ def verify(public_key_bytes: bytes, mensaje: bytes, firma: bytes, context: str) 
     
     try:
         public_key.verify(firma, _payload(mensaje, context))
+        log.info("Ed25519 verificó correctamente: firma=%d B", len(firma))
         return True
     except InvalidSignature:
         return False

@@ -12,7 +12,7 @@ Integrado desde Python 2.5, no como postgres o mysql que requieren servidor y li
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from app.exceptions import CollectionExistsError, UserExistsError
+from .exceptions import CollectionExistsError, UserExistsError
 
 # Siempre está en la raiz del proyecto, da igual donde se ejecute
 DB_PATH = Path(__file__).resolve().parent.parent / "picbox.db"

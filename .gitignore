@@ -1,0 +1,33 @@
+# Entorno virtual y caché de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Base de datos y datos generados (PKI, claves, imágenes cifradas)
+*.db
+*.sqlite
+*.sqlite3
+picbox-code/*.db
+picbox-code/data/
+picbox-code/app/__pycache__/*
+picbox-code/crypto/__pycache__/*
+data/
+ca/
+!data/.gitkeep
+
+# Certificados, claves, CRL, zips e imágenes locales
+*.pem
+*.key
+*.crt
+*.cer
+*.crl
+*.zip
+imagen_descifrada.png
+
+# Secretos y entorno local
+.env
+*.local
+.vscode/
+.DS_Store

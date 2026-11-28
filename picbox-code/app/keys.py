@@ -5,7 +5,7 @@ No se comparten las colecciones, solo archivos individuales (cada uno con su pro
 
 """
 
-from crypto import aead, kdf
+from ..crypto import aead, kdf
 
 
 def derive_kek(password: bytes, salt_kek: bytes) -> bytes:

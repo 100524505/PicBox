@@ -8,12 +8,12 @@ import string
 import logging
 from dataclasses import dataclass, field
 
-from app import db, keys
-from app.exceptions import (AccountLockedError, AuthError,
+from . import db, keys
+from .exceptions import (AccountLockedError, AuthError,
                             InvalidUsernameError, UserNotFoundError,
                             WeakPasswordError)
-from crypto import aead, asimetrico, firmas, kdf, pki
-from config import PICBOX_CA_PASSPHRASE, CA_KEY_PATH, CA_CERT_PATH
+from ..crypto import aead, asimetrico, firmas, kdf, pki
+from ..config import PICBOX_CA_PASSPHRASE, CA_KEY_PATH, CA_CERT_PATH
 
 
 log = logging.getLogger(__name__)

@@ -37,6 +37,9 @@ def aad_image(owner_id: str, image_id: str) -> bytes:
 def aad_image_name(owner_id: str, image_id: str) -> bytes:
     return b"picbox:filename:v1|" + f"{owner_id}|{image_id}".encode("utf-8")
 
+def aad_collection_name(owner_id: str, collection_id: str) -> bytes:
+    return b"picbox:collection_name:v1|" + f"{owner_id}|{collection_id}".encode("utf-8")
+
 def aad_enc_key(user_id: str) -> bytes:
     return b"picbox:enckey:v1|" + user_id.encode("utf-8")
 

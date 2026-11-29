@@ -21,6 +21,7 @@ from . import db, keys
 from ..config import CA_CERT_PATH, CA_CRL_PATH, PICBOX_CA_FINGERPRINT
 from .exceptions import (
     CollectionNotFoundError,
+    CollectionExistsError,
     ConfigError,
     ImageNotFoundError,
     ManifestError,
@@ -182,6 +183,14 @@ def _get_collection(session, collection_id: str):
         raise CollectionNotFoundError("La colección no existe")
     return collection
 
+def _decrypt_collection_name(session, collection_id: str, name_enc: bytes) -> str:
+    """Descifra el nombre de una colección con la KEK de la sesión."""
+    return aead.decrypt(
+        session.kek,
+        bytes(name_enc),
+        keys.aad_collection_name(session.user_id, collection_id),
+    ).decode("utf-8")
+
 def _unwrap_file_key(session, row) -> bytes:
     """Recupera la file_key de una imagen con la KEK de la sesión.
     """
@@ -195,18 +204,30 @@ def _unwrap_file_key(session, row) -> bytes:
 def create_collection(session, name: str) -> str:
     """Crea una colección y devuelve su id."""
     name = _clean_text(name, COLLECTION_NAME_MAX_LENGTH, "El nombre de la colección")
+    for coll in list_collections(session):
+        if coll["name"] == name:
+            raise CollectionExistsError("Ya existe una colección con ese nombre")
     collection_id = str(uuid.uuid4())
-    db.create_collection(collection_id, session.user_id, name, time.time())
+    name_enc = aead.encrypt(
+        session.kek,
+        name.encode("utf-8"),
+        keys.aad_collection_name(session.user_id, collection_id),
+    )
+    db.create_collection(collection_id, session.user_id, name_enc, time.time())
     return collection_id
 
 def list_collections(session) -> list[dict]:
     """Lista colecciones del usuario con su número de imágenes."""
     result = []
     for row in db.list_collections_by_owner(session.user_id):
+        try:
+            name = _decrypt_collection_name(session, row["id"], row["name_enc"])
+        except Exception:
+            name = "<no descifrable>"
         images = db.list_images_by_collection(row["id"])
         result.append({
             "id": row["id"],
-            "name": row["name"],
+            "name": name,
             "created_at": row["created_at"],
             "n_images": len(images),
         })
@@ -386,14 +407,14 @@ def build_manifest(session, collection_id: str, export_key: bytes,
             "encrypted_filename": _b64(row["filename_enc"]),
             "wrapped_file_key": _b64(export_wrapped_key),
         })
-
+    collection_name = _decrypt_collection_name(session, collection["id"], collection["name_enc"])
     manifest = {
         "version": MANIFEST_VERSION,
         "export_id": export_id,
         "sender_id": session.user_id,
         "sender_username": session.username,
         "collection_id": collection["id"],   # informativo, no se reutiliza al importar
-        "collection_name": collection["name"],
+        "collection_name": collection_name,
         "created_at": time.time(),
         "images": entries,
     }

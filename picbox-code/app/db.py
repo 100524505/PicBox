@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS colecciones (
     id          TEXT PRIMARY KEY, --único
     owner_id    TEXT NOT NULL, -- id del usuario dueño
-    name        TEXT NOT NULL,
+    name_enc    BLOB NOT NULL, -- nombre de la colección cifrado con AEAD
     created_at  REAL NOT NULL, -- time.time()
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     UNIQUE (owner_id, name) -- un usuario no puede tener dos colecciones con el mismo nombre
@@ -125,16 +125,16 @@ def reset_failed_attempts(user_id: str, db_path: Path = DB_PATH) -> None:
             )
 
 # CRUD colecciones
-def create_collection(collection_id: str, owner_id: str, name: str,
+def create_collection(collection_id: str, owner_id: str, name_enc: str,
                       created_at: float, db_path: Path = DB_PATH) -> None:
     
     try:
         with closing(get_connection(db_path)) as connection:
             with connection:
                 connection.execute(
-                    "INSERT INTO colecciones (id, owner_id, name, created_at) "
+                    "INSERT INTO colecciones (id, owner_id, name_enc, created_at) "
                     "VALUES (?, ?, ?, ?)",
-                    (collection_id, owner_id, name, created_at),
+                    (collection_id, owner_id, name_enc, created_at),
                 )
     except sqlite3.IntegrityError:
         raise CollectionExistsError("Ya existe una colección con ese nombre") from None

@@ -27,7 +27,13 @@ def _get_passphrase() -> str:
 
 
 if __name__ == "__main__":
-    fp = pki.init_ca(CA_DIR, passphrase=_get_passphrase())
+    from crypto.exceptions import CryptoError
+    try:
+        fp = pki.init_ca(CA_DIR, passphrase=_get_passphrase())
+    except CryptoError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+        
     print(f"\nCA generada en {CA_DIR}")
     print(f'Fingerprint SHA-256:\n  {fp}')
     print(f'\nPega en config.py o exporta:\n  PICBOX_CA_FINGERPRINT="{fp}"')

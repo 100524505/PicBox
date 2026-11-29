@@ -50,10 +50,10 @@ def decrypt(key: bytes, data: bytes, associated_data: bytes) -> bytes:
     if len(data) < NONCE_LENGTH + TAG_LENGTH:
         raise DecryptionError("Datos cifrados demasiado cortos")
     
-    nonce, cipherytag = data[:NONCE_LENGTH], data[NONCE_LENGTH:]
+    nonce, ciphertext = data[:NONCE_LENGTH], data[NONCE_LENGTH:]
     aesgcm = AESGCM(key)
     try:
-        plain_text = aesgcm.decrypt(nonce, cipherytag, associated_data)
+        plain_text = aesgcm.decrypt(nonce, ciphertext, associated_data)
         log.info("AES-256-GCM descifró correctamente: %d B", len(data))
         return plain_text
     except InvalidTag:

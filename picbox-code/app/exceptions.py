@@ -19,6 +19,9 @@ class AccountLockedError(Exception):
 class UserNotFoundError(Exception):
     """El usuario no existe."""
 
+#Errores de configuración
+class ConfigError(RuntimeError):
+    """Falta configuración necesaria (huella o passphrase de la CA)."""
 
 #Errores de colecciones e imágenes
 class CollectionExistsError(Exception):

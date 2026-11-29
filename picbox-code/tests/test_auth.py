@@ -2,7 +2,7 @@ from contextlib import closing
 
 import pytest
 from picbox.app import auth, db, keys
-from picbox.app.exceptions import (AccountLockedError, AuthError,
+from picbox.app.exceptions import (AccountLockedError, AuthError, ConfigError,
                             InvalidUsernameError, UserExistsError,
                             WeakPasswordError)
 from picbox.crypto import firmas, pki
@@ -282,8 +282,10 @@ def test_register_con_passphrase_de_la_ca_incorrecta_no_crea_usuario(db_path, mo
         auth.register("user1", PASSWORD, db_path)
     assert db.get_user("user1", db_path) is None, "Si no se pueden emitir los certificados, no debe quedar un usuario a medias"
 
-def test_register_sin_passphrase_de_la_ca_no_crea_usuario(db_path, monkeypatch):
+def test_register_sin_passphrase_da_error_de_configuracion(db_path, monkeypatch):
+    """El error debe ser ConfigError para que la CLI lo muestre sin traceback."""
     monkeypatch.setattr(auth, "PICBOX_CA_PASSPHRASE", "")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ConfigError):
         auth.register("user1", PASSWORD, db_path)
     assert db.get_user("user1", db_path) is None, "Sin CA configurada no debe crearse el usuario"
+

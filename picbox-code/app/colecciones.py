@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 import zipfile
@@ -20,6 +21,7 @@ from . import db, keys
 from ..config import CA_CERT_PATH, CA_CRL_PATH, PICBOX_CA_FINGERPRINT
 from .exceptions import (
     CollectionNotFoundError,
+    ConfigError,
     ImageNotFoundError,
     ManifestError,
     WeakPasswordError,
@@ -97,6 +99,18 @@ def _check_export_password(password: str) -> bytes:
         )
     return password.encode("utf-8")
 
+def _pinned_fingerprint() -> str:
+    """Devuelve la huella de la CA o falla con un error de configuración"""
+    fingerprint = (
+        PICBOX_CA_FINGERPRINT.strip().lower()
+        if isinstance(PICBOX_CA_FINGERPRINT, str) else ""
+    )
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ConfigError(
+            "Configura PICBOX_CA_FINGERPRINT"
+        )
+    return fingerprint
+
 def _verify_sender_cert(sign_cert_pem: bytes, expected_username: str) -> bytes:
     """ verifica el certificado del remitente contra la CA pinneada y devuelve su clave pública para verificar el manifiesto
     """
@@ -105,7 +119,7 @@ def _verify_sender_cert(sign_cert_pem: bytes, expected_username: str) -> bytes:
         crl_pem = CA_CRL_PATH.read_bytes()
         cert = pki.verify_user_cert(
             sign_cert_pem, ca_pem, crl_pem,
-            pki.USAGE_SIGN, expected_username, PICBOX_CA_FINGERPRINT,
+            pki.USAGE_SIGN, expected_username, _pinned_fingerprint(),
         )
         return pki.extract_ed25519_public_key(cert)
     except (CryptoError, OSError):
@@ -118,7 +132,7 @@ def _verify_recipient_cert(enc_cert_pem: bytes, expected_username: str) -> bytes
         crl_pem = CA_CRL_PATH.read_bytes()
         cert = pki.verify_user_cert(
             enc_cert_pem, ca_pem, crl_pem,
-            pki.USAGE_ENC, expected_username, PICBOX_CA_FINGERPRINT,
+            pki.USAGE_ENC, expected_username, _pinned_fingerprint(),
         )
         return pki.extract_rsa_public_key_der(cert)
     except (CryptoError, OSError):
@@ -323,7 +337,7 @@ def build_manifest(session, collection_id: str, export_key: bytes,
     """Construye el manifiesto de una colección (o subconjunto de imágenes que se quiere compartir)
     El manifiesto refleja el estado real de los ficheros cifrados en disco, no lo que haya en la BD
     Permite dos modos de exportación:
-    - Modo contraseña: kdf_salt y recipient_username =! None.
+    - Modo contraseña: kdf_salt != None y recipient_username = None
     - Modo dirigido:  kdf_salt = None, recipient_username y wrapped_export_key != None.
     """
     collection = _get_collection(session, collection_id)
@@ -484,6 +498,7 @@ def export_collection(session, collection_id: str, export_path, password: str | 
 
     if to_user is not None:
         # Modo dirigido: export_key aleatoria, envuelta con RSA-OAEP del destinatario.
+        to_user = to_user.strip().lower() # el usuario no es case sensitive (ana = AnA)
         recipient = db.get_user(to_user)
         if recipient is None:
             raise ManifestError("Destinatario no válido")
@@ -516,6 +531,8 @@ def export_collection(session, collection_id: str, export_path, password: str | 
             package.writestr(SIGNATURE_NAME, signature)
             for entry in manifest["images"]:
                 row = db.get_image(entry["id"], session.user_id)
+                if row is None:
+                    raise ManifestError("Paquete de exportación no válido")
                 ciphertext = _read_file(row["stored_path"])
                 # Si un .enc cambió entre build_manifest y ahora, abortamos:
                 # el manifiesto firmado ya no refleja el estado real.

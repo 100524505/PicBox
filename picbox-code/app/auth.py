@@ -9,9 +9,9 @@ import logging
 from dataclasses import dataclass, field
 
 from . import db, keys
-from .exceptions import (AccountLockedError, AuthError,
+from .exceptions import (AccountLockedError, AuthError, ConfigError,
                             InvalidUsernameError, UserNotFoundError,
-                            WeakPasswordError)
+                            UserExistsError, WeakPasswordError)
 from ..crypto import aead, asimetrico, firmas, kdf, pki
 from ..config import PICBOX_CA_PASSPHRASE, CA_KEY_PATH, CA_CERT_PATH
 
@@ -119,12 +119,15 @@ def _get_ca_passphrase() -> str:
     """ lee del archivo config la passphrase de la CA para emitir certificados(PICBOX_CA_PASSPHRASE)
     """
     if not PICBOX_CA_PASSPHRASE:
-        raise RuntimeError("El servicio de registro no está disponible")
+        raise ConfigError("Falta PICBOX_CA_PASSPHRASE: no se pueden emitir certificados")
     return PICBOX_CA_PASSPHRASE     
 
 def register(username: str, password: str, db_path: Path = db.DB_PATH) -> None:
     """Registra un usuario nuevo"""
     username = _check_username(username) # validar nombre
+    if db.get_user(username, db_path) is not None: # validar que no existe un usuario cone se nombre
+        raise UserExistsError("El usuario ya existe") 
+    
     _check_password(password, username) # validar contraseña
     password_bytes = password.encode("utf-8")
 

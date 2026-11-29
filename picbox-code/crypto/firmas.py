@@ -16,7 +16,7 @@ PUBLIC_KEY_LEN = 32
 SIGNATURE_LEN = 64
 SIGN_DOMAIN = b"picbox:sig:v1:" # si se firmase otra cosa con la misma clave, la firma no sería válida o intercambiable
 
-def generar_claves() -> tuple[Ed25519PrivateKey, Ed25519PublicKey]:
+def generar_claves() -> tuple[bytes, bytes]:
     """ Devuelve un par de claves (privada y pública) para el algoritmo Ed25519
     """
     private_key = Ed25519PrivateKey.generate()

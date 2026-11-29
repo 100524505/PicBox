@@ -10,7 +10,7 @@ from pathlib import Path
 from cryptography.x509 import ReasonFlags
 from . import auth, colecciones, db  
 from .exceptions import (
-    AccountLockedError, AuthError, CollectionExistsError,
+    AccountLockedError, AuthError, CollectionExistsError, ConfigError,
     CollectionNotFoundError, ImageNotFoundError, InvalidUsernameError,
     ManifestError, UserExistsError, UserNotFoundError, WeakPasswordError,
 )
@@ -30,6 +30,7 @@ _ERRORES = (
     (WeakPasswordError, "Contraseña débil"),
     (AccountLockedError, "Cuenta bloqueada"),
     (AuthError, "Error de autenticación"),
+    (ConfigError, "Configuración"),
     (CollectionNotFoundError, "Colección no encontrada"),
     (ImageNotFoundError, "Imagen no encontrada"),
     (ManifestError, "Error de verificación"),
@@ -282,7 +283,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Motivo de revocación")
 
     add("crl-refresh", cmd_crl_refresh, "Renueva la CRL", login=False)
-    
+
     return parser
 
 

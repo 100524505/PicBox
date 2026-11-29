@@ -57,7 +57,7 @@ def _adelantar_reloj(monkeypatch, dias):
     monkeypatch.setattr(pki, "_now", lambda: ahora() + datetime.timedelta(days=dias))
 
 
-# ---------- pruebas positivas ----------
+# pruebas positivas 
 def test_init_ca_crea_clave_certificado_y_crl(ca_propia):
     assert ca_propia["key"].exists() and ca_propia["cert"].exists() and ca_propia["crl"].exists()
     assert pki.fingerprint(ca_propia["cert"].read_bytes()) == ca_propia["fingerprint"], \

@@ -1,9 +1,10 @@
+"""Firma digital con Ed25519 (EdDSA sobre Curve25519).
+
+Se usa para firmar el manifiesto de las colecciones exportadas. Se ha elegido porque es rápido,
+usa claves y firmas cortas (32 y 64 bytes) y no depende de un nonce aleatorio: lo calcula a partir
+de la clave privada y el mensaje, así que un mal generador de números aleatorios no compromete la clave.
 """
-Utilizamos Ed25519 porque es más rápido que ECDSA y no depende de la aleatoriedad del nonce (lo genera)
-Librería:
-    Ed25519 is an elliptic curve signing algorithm using EdDSA and Curve25519. If you do not have legacy 
-    interoperability concerns then you should strongly consider using this signature algorithm.
-"""
+
 import logging
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
@@ -62,4 +63,3 @@ def verify(public_key_bytes: bytes, mensaje: bytes, firma: bytes, context: str) 
     except Exception as exc:
         return False
 
-""" Hay que asegurarse de que la clave privada se guarda cifrada y no en claro: en el archivo en el que se gestionan las claves"""

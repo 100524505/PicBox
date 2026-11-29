@@ -1,3 +1,10 @@
+"""Cifrado simétrico autenticado con AES-256-GCM.
+
+Todas las claves, imágenes y nombres que guarda PicBox se cifran con este módulo.
+El nonce (12 bytes) se genera dentro de encrypt() con os.urandom, de modo que
+nadie puede reutilizarlo ni fijarlo a mano. El resultado es nonce + texto cifrado + etiqueta (16 B).
+"""
+
 import os
 import logging
 log = logging.getLogger(__name__)

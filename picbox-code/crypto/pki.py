@@ -1,4 +1,9 @@
-# PKI de PicBox: CA autofirmada Ed25519, certificados X.509 de usuario, CRL
+"""PKI de PicBox: CA autofirmada con Ed25519, certificados X.509 de usuario (uno de firma y otro de
+cifrado) y lista de certificados revocados (CRL).
+
+La CA emite los certificados al registrar un usuario, y al importar un paquete se verifica el
+certificado del remitente contra la CA fijada por su huella y contra la CRL.
+"""
 
 #imports
 import os

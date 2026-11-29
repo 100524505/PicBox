@@ -1,14 +1,11 @@
-"""
-Cifrado asimétrico RSA-OAEP para transportar claves pequeñas (la clave de exportación).
-OAEP añade aleatoriedad y redundancia
+"""Cifrado asimétrico con RSA-OAEP, para hacer llegar claves pequeñas a otro usuario
+(en PicBox, la clave de exportación de un paquete dirigido a un destinatario).
 
-Usar DER porque serializa directamente en bytes, es binario y más compacto (sin cabeceras) 
-lo que permite guardarlo tal cual en las columnas BLOB de SQLite 
-y pasarlo sin conversiones a wrap_key/unwrap_key
-
-Usar PKCS8 pq es el estándar moderno e independiente del algoritmo 
-(sirve para RSA, Ed25519, ECDSA, etc.)
+OAEP añade aleatoriedad al cifrado: la misma clave cifrada dos veces da resultados distintos.
+Las claves RSA se serializan en DER (PKCS#8 la privada y SubjectPublicKeyInfo la pública): es un
+formato binario y compacto que se guarda tal cual en las columnas BLOB de SQLite.
 """
+
 import logging
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization

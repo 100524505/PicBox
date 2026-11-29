@@ -1,16 +1,22 @@
+"""Derivación de claves a partir de contraseñas con Argon2id.
+
+Se usa para obtener el auth_hash (que se guarda) y la KEK (que no se guarda) a partir de la
+contraseña del usuario, y también la clave de exportación de un paquete.
+Parámetros: segunda opción recomendada por el RFC 9106.
+"""
+
 import os
 import logging
 log = logging.getLogger(__name__)
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
-SALT_LENGTH = 16  # Length of the salt in bytes (128 bits)
-ARGON2_ITERATIONS = 3  # Number of iterations for the Argon2id algorithm
-ARGON2_MEMORY_COST = 1024 * 64  # Memory cost parameter (in kibibytes)
-ARGON2_LANES = 4  # Degree of parallelism
-ARGON2_LENGTH = 32  # Desired length of the derived key in bytes
+SALT_LENGTH = 16  # longitud de la salt en bytes (128 bits)
+ARGON2_ITERATIONS = 3  # número de iteraciones
+ARGON2_MEMORY_COST = 1024 * 64  # memoria en KiB (64 MiB)
+ARGON2_LANES = 4  # grado de paralelismo
+ARGON2_LENGTH = 32  # longitud de la clave derivada en bytes (256 bits)
 
-# https://cryptography.io/en/44.0.1/hazmat/primitives/key-derivation-functions/
 
 def gen_salt() -> bytes:
     """Generate a random salt for key derivation."""

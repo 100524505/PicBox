@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS colecciones (
     name_enc    BLOB NOT NULL, -- nombre de la colección cifrado con AEAD
     created_at  REAL NOT NULL, -- time.time()
     FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
-    UNIQUE (owner_id, name) -- un usuario no puede tener dos colecciones con el mismo nombre
+    UNIQUE (owner_id, name_enc) -- un usuario no puede tener dos colecciones con el mismo nombre
 );
 
 CREATE TABLE IF NOT EXISTS images (

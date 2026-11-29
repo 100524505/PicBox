@@ -87,7 +87,7 @@ def test_reset_de_intentos_desbloquea(db_path):
 def test_crear_y_leer_coleccion(db_path):
     uid = _crear_usuario(db_path)
     db.create_collection("c1", uid, "vacaciones", 1.0, db_path)
-    assert db.get_collection("c1", uid, db_path)["name"] == "vacaciones"
+    assert db.get_collection("c1", uid, db_path)["name_enc"] == "vacaciones"
 
 
 def test_nombre_de_coleccion_repetido_para_el_mismo_usuario(db_path):
@@ -116,7 +116,7 @@ def test_las_colecciones_salen_ordenadas_por_fecha(db_path):
     uid = _crear_usuario(db_path)
     db.create_collection("c2", uid, "segunda", 2.0, db_path)
     db.create_collection("c1", uid, "primera", 1.0, db_path)
-    nombres = [c["name"] for c in db.list_collections_by_owner(uid, db_path)]
+    nombres = [c["name_enc"] for c in db.list_collections_by_owner(uid, db_path)]
     assert nombres == ["primera", "segunda"]
 
 

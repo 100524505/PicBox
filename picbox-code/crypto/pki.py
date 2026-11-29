@@ -324,6 +324,23 @@ def revoke_cert(ca_key_path, ca_cert_path, crl_path, serial_number, passphrase, 
     _atomic_write(crl_path, _build_crl(ca_key, ca_cert, [*crl, entry.build()], number))
     log.info("Certificado revocado: serial=%d, motivo=%s", serial_number, reason)
 
+def renew_crl(ca_key_path, ca_cert_path, crl_path, passphrase):
+    """Vuelve a firmar la CRL con las mismas entradas y una nueva fecha de caducidad.
+    Sirve para renovarla antes de que caduque, aunque no se haya revocado nada
+    """
+    ca_key = _load_ca_key(ca_key_path, passphrase)
+    try:
+        ca_cert = load_cert(Path(ca_cert_path).read_bytes())
+        crl = load_crl(Path(crl_path).read_bytes())
+    except (OSError, TypeError) as exc:
+        raise CryptoError("No se pudo leer la CA o la CRL") from exc
+    _verify_crl(crl, ca_cert)  # la CRL actual debe ser la nuestra (aunque haya caducado)
+    try:
+        number = crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number + 1
+    except x509.ExtensionNotFound as exc:
+        raise CryptoError("La CRL no contiene la extensión CRLNumber") from exc
+    _atomic_write(crl_path, _build_crl(ca_key, ca_cert, [*crl], number))
+    log.info("CRL renovada: número=%d", number)
 
 def is_revoked(crl_pem, serial_number):
     """ devuelve True si el número de serie del certificado está incluido en la CRL

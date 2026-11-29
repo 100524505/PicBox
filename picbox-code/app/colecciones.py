@@ -1,19 +1,21 @@
 """
-El manifiesto es un diccionario con la información de una colección de imágenes en un momento (snapshot)
-Se crea y firma el manifiesto cuando se va a exportar una imagen de manera que el receptor pueda comprobar la autenticidad
-(si se firmase cada imagen indiv, repetirlas o borrar una no sería detectable)
-Si cambia la colección, el manifiesto firmado sigue siendo válido para las imágenes exportadas previamente, pero no para la colección actual.
+Colecciones de imágenes cifradas. Se pueden exportar cifradas con una contraseña de exportación o dirigidas a un usuario registrado en el 
+sistema (no requiere una contraseña adicional, descifra con su Kpriv)
+
+El manifiesto es un diccionario con la información de una colección de imágenes en un momento (snapshot) que Se crea y firma cuando se va a 
+exportar una imagen de manera que el receptor pueda comprobar la autenticidad (si se firmase cada imagen indiv, repetirlas o borrar una no sería detectable)
 """
 import base64
 import hashlib
 import json
+import os
 import time
 import uuid
 import zipfile
 import logging
 from pathlib import Path
 
-from ..crypto import aead, firmas, kdf, pki
+from ..crypto import aead, firmas, kdf, pki, asimetrico
 from . import db, keys
 from ..config import CA_CERT_PATH, CA_CRL_PATH, PICBOX_CA_FINGERPRINT
 from .exceptions import (
@@ -39,6 +41,13 @@ SUPPORTED_MANIFEST_VERSIONS = {1} # en caso de añadir más versiones, las antig
 MANIFEST_NAME = "manifest.json"
 SIGNATURE_NAME = "manifest.sig"
 
+_IMAGE_TYPES = (
+    (b"\x89PNG\r\n\x1a\n", {".png"}),
+    (b"\xff\xd8\xff", {".jpg", ".jpeg"}),
+    (b"GIF87a", {".gif"}),
+    (b"GIF89a", {".gif"}),
+)
+
 log = logging.getLogger(__name__)
 
 # métodos internos (privados)
@@ -56,7 +65,7 @@ def _unb64(text: str) -> bytes:
 
 def _canonical_json(obj: dict) -> bytes:
     """Serialización uniforme: ordena las claves alfabéticamente y elimina los espacios innecesarios
-    Evita que dos exportaciones del mismo manifiesto generen bytes distintos y por tanto firmas distintas
+    Evita que dos exportaciones del mismo manifiesto generen bytes y firmas distintos
     """
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -101,6 +110,31 @@ def _verify_sender_cert(sign_cert_pem: bytes, expected_username: str) -> bytes:
         return pki.extract_ed25519_public_key(cert)
     except (CryptoError, OSError):
         raise ManifestError("Paquete de exportación no válido") from None
+
+def _verify_recipient_cert(enc_cert_pem: bytes, expected_username: str) -> bytes:
+    """Verifica el certificado de cifrado del destinatario y devuelve su clave pública RSA"""
+    try:
+        ca_pem = CA_CERT_PATH.read_bytes()
+        crl_pem = CA_CRL_PATH.read_bytes()
+        cert = pki.verify_user_cert(
+            enc_cert_pem, ca_pem, crl_pem,
+            pki.USAGE_ENC, expected_username, PICBOX_CA_FINGERPRINT,
+        )
+        return pki.extract_rsa_public_key_der(cert)
+    except (CryptoError, OSError):
+        raise ManifestError("Destinatario no válido") from None
+
+def _check_image_type(filename: str, data: bytes) -> None:
+    """Solo se admiten PNG, JPEG, GIF y WebP: se mira el contenido, no solo la extensión para evitar que un usuario cifre algo no esperado"""
+    ext = Path(filename).suffix.lower()
+    for magic, extensions in _IMAGE_TYPES:
+        if data.startswith(magic):
+            valid = ext in extensions
+            break
+    else:
+        valid = data[:4] == b"RIFF" and data[8:12] == b"WEBP" and ext == ".webp"
+    if not valid:
+        raise ValueError("Solo se admiten imágenes PNG, JPEG, GIF o WebP")
 
 # sistema de ficheros
 def _file_path(stored_path: str) -> Path:
@@ -182,6 +216,7 @@ def add_image(session, collection_id: str, filename: str,
         raise ValueError(
             f"La imagen debe ser bytes y pesar como máximo {MAX_IMAGE_BYTES} bytes"
         )
+    _check_image_type(filename, image_bytes)
     _get_collection(session, collection_id)
 
     owner_id = session.user_id
@@ -281,13 +316,29 @@ def delete_image(session, image_id: str) -> None:
 
 # Manifiesto y exportación
 def build_manifest(session, collection_id: str, export_key: bytes,
-                   kdf_salt: bytes,
+                   kdf_salt: bytes | None = None,
+                   recipient_username: str | None = None,
+                   wrapped_export_key: bytes | None = None,
                    image_ids: list[str] | None = None) -> dict:
     """Construye el manifiesto de una colección (o subconjunto de imágenes que se quiere compartir)
     El manifiesto refleja el estado real de los ficheros cifrados en disco, no lo que haya en la BD
+    Permite dos modos de exportación:
+    - Modo contraseña: kdf_salt y recipient_username =! None.
+    - Modo dirigido:  kdf_salt = None, recipient_username y wrapped_export_key != None.
     """
     collection = _get_collection(session, collection_id)
     rows = db.list_images_by_collection(collection_id)
+
+    #check que se llame a la funcion con un solo modo de exportación
+    password_mode = kdf_salt is not None
+    directed_mode = (
+        recipient_username is not None
+        and wrapped_export_key is not None
+    )
+    if password_mode == directed_mode:
+        raise ValueError("Configuración de exportación no válida")
+    if (recipient_username is None) != (wrapped_export_key is None):
+        raise ValueError("Configuración de exportación no válida")
 
     if image_ids is not None:
         wanted = set(image_ids)
@@ -322,7 +373,7 @@ def build_manifest(session, collection_id: str, export_key: bytes,
             "wrapped_file_key": _b64(export_wrapped_key),
         })
 
-    return {
+    manifest = {
         "version": MANIFEST_VERSION,
         "export_id": export_id,
         "sender_id": session.user_id,
@@ -330,9 +381,17 @@ def build_manifest(session, collection_id: str, export_key: bytes,
         "collection_id": collection["id"],   # informativo, no se reutiliza al importar
         "collection_name": collection["name"],
         "created_at": time.time(),
-        "kdf_salt": _b64(kdf_salt),
         "images": entries,
     }
+
+    if kdf_salt is not None:
+        manifest["kdf_salt"] = _b64(kdf_salt)
+    if recipient_username is not None:
+        manifest["recipient_username"] = recipient_username
+        manifest["wrapped_export_key"] = _b64(wrapped_export_key)
+
+    return manifest
+
 
 
 def _manifest_context(sender_id: str, export_id: str) -> str:
@@ -372,13 +431,28 @@ def _parse_manifest(manifest_bytes: bytes) -> dict:
         raise ManifestError("Versión de manifiesto no soportada")
 
     for field in ("export_id", "sender_id", "sender_username",
-                  "collection_name", "kdf_salt"):
+                  "collection_name"):
         if not isinstance(manifest.get(field), str):
             raise ManifestError(f"Manifiesto sin el campo '{field}'") # la seguridad reside en la firma, no en la oscuridad sobre los campos
 
     _check_uuid(manifest["export_id"])
-    if len(_unb64(manifest["kdf_salt"])) != kdf.SALT_LENGTH:
-        raise ManifestError("Salt del manifiesto no válida")
+
+    has_password = "kdf_salt" in manifest
+    has_recipient = "recipient_username" in manifest
+    has_wrapped_key = "wrapped_export_key" in manifest
+    has_directed = has_recipient and has_wrapped_key
+    if (has_password == has_directed) or (has_recipient != has_wrapped_key) or (has_password and (has_recipient or has_wrapped_key)):
+        # No acepta dos modos a la vez, ningún modo, ni 'medias' configuraciones
+        raise ManifestError("Configuración de manifiesto no válida.")
+
+    if has_password:
+        if len(_unb64(manifest["kdf_salt"])) != kdf.SALT_LENGTH:
+            raise ManifestError("Salt del manifiesto no válida")
+        
+    if has_directed:
+        if not isinstance(manifest["recipient_username"], str):
+            raise ManifestError("Destinatario no válido")
+        _unb64(manifest["wrapped_export_key"])    
 
     images = manifest.get("images")
     if not isinstance(images, list) or not 1 <= len(images) <= MAX_EXPORT_IMAGES:
@@ -401,13 +475,35 @@ def _parse_manifest(manifest_bytes: bytes) -> dict:
 
     return manifest
 
-def export_collection(session, collection_id: str, export_path, password: str, image_ids: list[str] | None = None) -> Path:
-    """Exporta una colección (o parte de ella) a un paquete .zip firmado """
-    password_bytes = _check_export_password(password)
-    kdf_salt = kdf.gen_salt()
-    export_key = kdf.derive_key(password_bytes, kdf_salt)
+def export_collection(session, collection_id: str, export_path, password: str | None = None, to_user: str | None = None, image_ids: list[str] | None = None) -> Path:
+    """Exporta una colección (o parte de ella) a un paquete .zip firmado 
+    permite la exportación con contraseña de cifrado o la exportación dirigida a un usuario registrado
+    (que descifra con su propia clave privada lo que han cifrado usando su clave pública)"""
+    if (password is None) == (to_user is None):
+        raise ValueError("Modo de exportación no válido")
 
-    manifest = build_manifest(session, collection_id, export_key, kdf_salt, image_ids)
+    if to_user is not None:
+        # Modo dirigido: export_key aleatoria, envuelta con RSA-OAEP del destinatario.
+        recipient = db.get_user(to_user)
+        if recipient is None:
+            raise ManifestError("Destinatario no válido")
+        bob_pub_der = _verify_recipient_cert(bytes(recipient["enc_cert"]), to_user)
+        export_key = os.urandom(32)
+        wrapped_export_key = asimetrico.cifrar_clave(bob_pub_der, export_key)
+        manifest = build_manifest(
+            session, collection_id, export_key,
+            kdf_salt=None,
+            recipient_username=to_user,
+            wrapped_export_key=wrapped_export_key,
+            image_ids=image_ids,
+        )
+    else: # modo exportación con contraseña
+        password_bytes = _check_export_password(password)
+        kdf_salt = kdf.gen_salt()
+        export_key = kdf.derive_key(password_bytes, kdf_salt)
+
+        manifest = build_manifest(session, collection_id, export_key, kdf_salt, image_ids)
+    
     manifest_bytes, signature = sign_manifest(session, manifest)
 
     export_path = Path(export_path)
@@ -434,13 +530,11 @@ def export_collection(session, collection_id: str, export_path, password: str, i
     return export_path
 
 
-def import_collection(session, package_path, password: str,
-                      new_name: str | None = None) -> str:
+def import_collection(session, package_path, password: str | None = None, new_name: str | None = None) -> str:
     """Importa un paquete como colección nueva del usuario y devuelve su id
     Lee el manifiesto y la firma del ZIP, valida la estructura, la firma y las imágenes y las descifra y
     si algo falla borra toda la colección y lanza ManifestError
     """
-    password_bytes = _check_export_password(password)
     try:
         with zipfile.ZipFile(package_path) as package:
             manifest_bytes = package.read(MANIFEST_NAME)
@@ -460,21 +554,37 @@ def import_collection(session, package_path, password: str,
                 manifest_bytes, signature,
                 _manifest_context(manifest["sender_id"], manifest["export_id"]),
             )
+            export_key = _resolve_export_key(session, manifest, password)
             collection_id = _import_images(
-                session, package, manifest, password_bytes, new_name
+                session, package, manifest, export_key, new_name
             )
     except (zipfile.BadZipFile, KeyError) as exc:
         raise ManifestError("Paquete de exportación no válido") from exc
     log.info("Colección importada: id=%s, verificada con Ed25519 + CA", collection_id)
     return collection_id
 
+def _resolve_export_key(session, manifest: dict, password: str | None) -> bytes:
+    """Devuelve la export_key según el modo de exportación."""
+    if "recipient_username" in manifest:
+        # Modo dirigido.
+        if manifest["recipient_username"] != session.username:
+            raise ManifestError("Receptor no válido para el paquete")
+        try:
+            return asimetrico.descifrar_clave(session.enc_private_key, _unb64(manifest["wrapped_export_key"]))
+        except CryptoError:
+            raise ManifestError("Paquete de exportación no válido") from None
 
-def _import_images(session, package, manifest: dict, password_bytes: bytes,
-                   new_name: str | None) -> str:
+    # Modo contraseña.
+    if password is None:
+        raise ManifestError("Este paquete requiere contraseña")
+    password_bytes = _check_export_password(password)
+    return kdf.derive_key(password_bytes, _unb64(manifest["kdf_salt"]))
+
+
+def _import_images(session, package, manifest: dict, export_key: bytes, new_name: str | None) -> str:
     """Descifra las imágenes del paquete y las guarda con las claves del usuario."""
     sender_id = manifest["sender_id"]
     export_id = manifest["export_id"]
-    export_key = kdf.derive_key(password_bytes, _unb64(manifest["kdf_salt"]))
 
     name = new_name if new_name is not None else manifest["collection_name"]
     collection_id = create_collection(session, name)

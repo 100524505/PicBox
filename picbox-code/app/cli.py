@@ -174,19 +174,38 @@ def cmd_image_delete(args, session):
 
 
 def cmd_export(args, session):
-    """exporta una colección a un zip cifrado con contraseña"""
-    password = _ask_new_password("Contraseña de exportación",
-                                 colecciones.EXPORT_PASSWORD_MIN_LENGTH)
-    out = colecciones.export_collection(
-        session, args.collection_id, args.output, password)
+    """exporta una colección a un zip cifrado con contraseña o mediante RSA"""
+    if args.to_user: # exportacion dirigida
+        if args.password:
+            raise CliError("Usa --password o --to-user, no ambos")
+        out = colecciones.export_collection(
+            session, args.collection_id, args.output,
+            to_user=args.to_user,
+        )
+    else: #exportacion con contraseña
+        password = args.password or _ask_new_password("Contraseña de exportación")
+        out = colecciones.export_collection(
+            session, args.collection_id, args.output,
+            password=password,
+        )
     print(f"Paquete exportado: {out}")
 
 
 def cmd_import(args, session):
     """importa una colección pidiendo su contraseña"""
-    password = getpass.getpass("Contraseña de exportación: ")
+    password = args.password
+    if password is None:
+        try:
+            cid = colecciones.import_collection(
+                session, args.package, password=None, new_name=args.name)
+            print(f"Colección importada: {cid}")
+            return
+        except ManifestError as exc:
+            if "requiere contraseña" not in str(exc):
+                raise
+            password = getpass.getpass("Contraseña de exportación: ")
     cid = colecciones.import_collection(
-        session, args.package, password, new_name=args.name)
+        session, args.package, password=password, new_name=args.name)
     print(f"Colección importada: {cid}")
 
 
@@ -197,6 +216,11 @@ def cmd_revoke(args, _):
                     passphrase, reason=_MOTIVOS_REVOCACION.get(args.reason))
     print(f"Certificado {args.serial} (0x{args.serial:x}) revocado")
 
+def cmd_crl_refresh(args, _):
+    """renueva la CRL de la CA"""
+    passphrase = getpass.getpass("Passphrase de la CA: ")
+    pki.renew_crl(CA_KEY_PATH, CA_CERT_PATH, CA_CRL_PATH, passphrase)
+    print("CRL renovada correctamente")
 
 # parser
 _USER_OPT = argparse.ArgumentParser(add_help=False)
@@ -240,14 +264,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p = add("export", cmd_export, "Exporta una colección a un ZIP firmado")
     p.add_argument("collection_id")
     p.add_argument("output")
+    p.add_argument("--password", help="Exportar con contraseña compartida")
+    p.add_argument("--to-user", dest="to_user", help="Exportar cifrado para ese usuario (RSA-OAEP)")
+    
     p = add("import", cmd_import, "Importa una colección desde un ZIP")
     p.add_argument("package")
+    
+    p.add_argument("--password", help="Contraseña de exportación (si aplica)")
     p.add_argument("--name", help="Nombre para la nueva colección")
 
     p = add("revoke", cmd_revoke, "Revoca un certificado por su serie", login=False)
     p.add_argument("serial", type=_serial, help="Serie en decimal o 0x...")
     p.add_argument("--reason", choices=sorted(_MOTIVOS_REVOCACION),
                    help="Motivo de revocación")
+
+    add("crl-refresh", cmd_crl_refresh, "Renueva la CRL", login=False)
+    
     return parser
 
 

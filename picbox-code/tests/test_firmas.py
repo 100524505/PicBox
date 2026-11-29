@@ -1,6 +1,6 @@
 import pytest
-from crypto import firmas
-from crypto.exceptions import CryptoError
+from picbox.crypto import firmas
+from picbox.crypto.exceptions import CryptoError
 
 MSG = b"imagen cifrada"
 CTX = "img|user-1|image-1"

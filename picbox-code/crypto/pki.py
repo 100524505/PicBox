@@ -413,3 +413,4 @@ def extract_rsa_public_key_der(cert):
              "El certificado no contiene una clave válida")
     return key.public_bytes(serialization.Encoding.DER,
                             serialization.PublicFormat.SubjectPublicKeyInfo)
+

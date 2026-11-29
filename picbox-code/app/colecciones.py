@@ -502,7 +502,7 @@ def export_collection(session, collection_id: str, export_path, password: str | 
         kdf_salt = kdf.gen_salt()
         export_key = kdf.derive_key(password_bytes, kdf_salt)
 
-        manifest = build_manifest(session, collection_id, export_key, kdf_salt, image_ids)
+        manifest = build_manifest(session, collection_id, export_key, kdf_salt, image_ids=image_ids)
     
     manifest_bytes, signature = sign_manifest(session, manifest)
 

@@ -1,14 +1,14 @@
-########## CAMBIAR ##########
-
 from contextlib import closing 
 
 import pytest
-from app import auth, db, keys
-from app.exceptions import (AccountLockedError, AuthError,
+from picbox.app import auth, db, keys
+from picbox.app.exceptions import (AccountLockedError, AuthError,
                             InvalidUsernameError, UserExistsError,
                             WeakPasswordError)
-from crypto import firmas
+from picbox.crypto import firmas, pki
+from picbox.crypto.exceptions import CryptoError
 
+pytestmark = pytest.mark.usefixtures("usar_ca_temporal")  # register necesita una CA
 PASSWORD = "frase-muy-larga-2417"
 
 # Crear DB temporal, no toca la real
@@ -57,7 +57,7 @@ def test_password_con_palabra_prohibida():
         "mi-PicBox-muy-larga-x",
     ]
     for password in prohibidas:
-        with pytest.raises(WeakPasswordError, match="palabras comunes"):
+        with pytest.raises(WeakPasswordError, match="contener la palabra"):
             auth._check_password(password, "user")
 
 def test_password_con_secuencia_de_numeros():
@@ -246,3 +246,44 @@ def test_clave_de_firma_manipulada_se_rechaza(db_path, usuario):
                 (bytes(manipulada), user["id"]))
     with pytest.raises(AuthError):
         auth.login("user1", PASSWORD, db_path)
+
+
+# certificados al registrarse 
+def _verificar_cert(ca, pem, usage, username):
+    return pki.verify_user_cert(
+        pem, ca["cert"].read_bytes(), ca["crl"].read_bytes(), usage,
+        username, ca["fingerprint"])
+
+def test_register_emite_certificados_validos(db_path, ca_temporal):
+    auth.register("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    cert_firma = _verificar_cert(ca_temporal, bytes(user["sign_cert"]), pki.USAGE_SIGN, "user1")
+    cert_cifrado = _verificar_cert(ca_temporal, bytes(user["enc_cert"]), pki.USAGE_ENC, "user1")
+    assert pki.extract_ed25519_public_key(cert_firma) == bytes(user["sign_public_key"]), \
+        "El certificado de firma debe certificar la clave de firma del usuario"
+    assert pki.extract_rsa_public_key_der(cert_cifrado) == bytes(user["enc_public_key"]), \
+        "El certificado de cifrado debe certificar la clave de cifrado del usuario"
+
+def test_el_certificado_pertenece_solo_a_su_usuario(db_path, ca_temporal):
+    auth.register("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    with pytest.raises(CryptoError):
+        _verificar_cert(ca_temporal, bytes(user["sign_cert"]), pki.USAGE_SIGN, "user2")
+
+def test_login_devuelve_los_certificados_en_la_sesion(db_path, usuario):
+    session = auth.login("user1", PASSWORD, db_path)
+    user = db.get_user("user1", db_path)
+    assert session.sign_cert == bytes(user["sign_cert"]), "La sesión debe llevar el certificado de firma"
+    assert session.enc_cert == bytes(user["enc_cert"]), "La sesión debe llevar el certificado de cifrado"
+
+def test_register_con_passphrase_de_la_ca_incorrecta_no_crea_usuario(db_path, monkeypatch):
+    monkeypatch.setattr(auth, "PICBOX_CA_PASSPHRASE", "passphrase-incorrecta-larga")
+    with pytest.raises(CryptoError):
+        auth.register("user1", PASSWORD, db_path)
+    assert db.get_user("user1", db_path) is None, "Si no se pueden emitir los certificados, no debe quedar un usuario a medias"
+
+def test_register_sin_passphrase_de_la_ca_no_crea_usuario(db_path, monkeypatch):
+    monkeypatch.setattr(auth, "PICBOX_CA_PASSPHRASE", "")
+    with pytest.raises(RuntimeError):
+        auth.register("user1", PASSWORD, db_path)
+    assert db.get_user("user1", db_path) is None, "Sin CA configurada no debe crearse el usuario"

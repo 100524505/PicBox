@@ -7,7 +7,6 @@ Además, aporta transacciones atómicas (como los inserts) en lugar de dejar est
 También es compatible con el tipo BLOB (con el que podemos guardar archivos grandes en bytes) vs json o csv.
 Integrado desde Python 2.5, no como postgres o mysql que requieren servidor y librerías externas.
 """
-# CHECK añadir tests solo para capa base de datos también 
 
 import sqlite3
 from contextlib import closing

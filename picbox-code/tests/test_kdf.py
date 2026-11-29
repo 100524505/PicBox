@@ -1,5 +1,5 @@
 import pytest
-from crypto import kdf
+from picbox.crypto import kdf
 
 PASSWORD = b"password-prueba"
 

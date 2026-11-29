@@ -1,8 +1,6 @@
-########## CAMBIAR ##########
-
 import pytest
-from app import keys
-from crypto import aead, kdf
+from picbox.app import keys
+from picbox.crypto import aead, kdf
 
 
 def test_derive_kek_es_determinista():

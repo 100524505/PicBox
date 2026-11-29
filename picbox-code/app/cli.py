@@ -16,6 +16,7 @@ from .exceptions import (
 )
 from ..config import CA_CERT_PATH, CA_CRL_PATH, CA_KEY_PATH
 from ..crypto import pki  
+from ..crypto.aead import DecryptionError
 from ..crypto.exceptions import CryptoError
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,8 @@ _ERRORES = (
     (ImageNotFoundError, "Imagen no encontrada"),
     (ManifestError, "Error de verificación"),
     (CryptoError, "Error criptográfico"),
+    (DecryptionError, "Error de descifrado"),
+    (ValueError, "Error"),
     (UserExistsError, "Error"),
     (UserNotFoundError, "Error"),
     (CollectionExistsError, "Error"),

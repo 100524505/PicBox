@@ -1,5 +1,5 @@
 import pytest
-from crypto import aead
+from picbox.crypto import aead
 
 DATA = b"datos de prueba"
 AAD = b"user-1|image-1"
